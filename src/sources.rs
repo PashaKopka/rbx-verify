@@ -144,35 +144,9 @@ pub fn run(report: &mut Value, wait: u64, timeout: u64, error_code: &mut u8) -> 
     let raw = fs::read_to_string(CONFIG)?;
     let config: Config = toml::from_str(&raw)?;
     let settings = config.studio.context("missing [studio] configuration")?;
-    let place = settings.place_id;
-    ensure!(
-        place > 0 && place < (1 << 53),
-        "expected a positive, exactly representable place_id"
-    );
+    let (place, inputs) = settings.inputs(config.inputs)?;
     let roots: Vec<_> = settings.mappings.keys().cloned().collect();
-    ensure!(!roots.is_empty(), "missing Studio mappings");
-    let mut inputs = config.inputs;
-    inputs.push(CONFIG.into());
-    for (root, dir) in &settings.mappings {
-        ensure!(
-            root.split('/').all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')),
-            "invalid Studio root {root}"
-        );
-        ensure!(
-            !roots.iter().any(|r| r.starts_with(&format!("{root}/"))),
-            "overlapping Studio roots"
-        );
-        ensure!(
-            dir.components()
-                .all(|c| matches!(c, std::path::Component::Normal(_))),
-            "expected project-relative mapping: {}",
-            dir.display()
-        );
-        ensure!(dir.is_dir(), "missing mapped directory {}", dir.display());
-        if !inputs.iter().any(|p| dir.starts_with(p)) {
-            inputs.push(dir.clone())
-        }
-    }
+
     let mut snapshot = Snapshot::start()?;
     let hash = snapshot.hash(&inputs)?;
     report["inputs"] = json!(inputs);
@@ -244,4 +218,41 @@ pub fn run(report: &mut Value, wait: u64, timeout: u64, error_code: &mut u8) -> 
         return Ok(4);
     }
     result.map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+impl Settings {
+    pub fn inputs(&self, inputs: Vec<PathBuf>) -> Result<(u64, Vec<PathBuf>)> {
+        let place = self.place_id;
+        ensure!(
+            place > 0 && place < (1 << 53),
+            "expected a positive, exactly representable place_id"
+        );
+        let roots: Vec<_> = self.mappings.keys().cloned().collect();
+        ensure!(!roots.is_empty(), "missing Studio mappings");
+        let mut inputs = inputs;
+        inputs.push(CONFIG.into());
+        for (root, dir) in &self.mappings {
+            ensure!(
+                root.split('/')
+                    .all(|s| !s.is_empty()
+                        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')),
+                "invalid Studio root {root}"
+            );
+            ensure!(
+                !roots.iter().any(|r| r.starts_with(&format!("{root}/"))),
+                "overlapping Studio roots"
+            );
+            ensure!(
+                dir.components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_))),
+                "expected project-relative mapping: {}",
+                dir.display()
+            );
+            ensure!(dir.is_dir(), "missing mapped directory {}", dir.display());
+            if !inputs.iter().any(|p| dir.starts_with(p)) {
+                inputs.push(dir.clone())
+            }
+        }
+        Ok((place, inputs))
+    }
 }

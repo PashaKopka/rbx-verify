@@ -155,3 +155,52 @@ ownership. `status` rechecks disk inputs only.
 - Exit 0 means matching sources, 1 differences, 2 configuration or dependency
   error, 3 blocked target or unsupported reader, 4 stale, 5 timeout,
   6 infrastructure failure and 130 cancellation.
+
+## Live scenario preparation
+
+`rbx-verify test [scenario] --json` prepares a job locally. Add an ordered
+list to the project configuration alongside the Studio mappings above.
+
+```toml
+[live]
+scenarios = ["startup", "inventory"]
+```
+
+Each name selects a trusted `verification/<name>.luau` file. Omit the
+argument to select all required scenarios. Preparation fingerprints the
+verification directory, config, mapped sources and declared inputs. It
+bundles each scenario with the harness in memory and retains hashes only.
+It does not compile or execute project code.
+
+**Live execution is disabled.** Valid jobs return blocked (3) and no
+evidence. The CLI never contacts Studio for this command. No config flag
+can bypass the ownership and pre-start isolation requirements. A future
+transport must hold the queue lease, verify Edit sources, guarantee owned
+cleanup, enforce a hard deadline and supply fresh fixtures for each run.
+
+A scenario returns a table with a server and/or client function and optional
+setup. For example, a client-only scenario could use
+
+```luau
+return {
+    client = function(t)
+        local player = t:await("local player", function()
+            return game:GetService("Players").LocalPlayer
+        end)
+        t:expect("player joined", player:IsA("Player"), true)
+        t:checkpoint("joined")
+    end,
+}
+```
+
+The harness runs once per required context. Register cleanup with
+`t:defer(fn)` before changing state. Cleanup runs in reverse order after
+success or a caught failure. Waits are cooperative. The host supplies
+the clock, deadline, cancellation, wait function, fixture and tagged
+errors. Only matching job, session, scenario and context errors count.
+A missing assertion fails the context. Checkpoint capture is optional
+and unavailability is recorded independently.
+
+Run `luau tests/harness.luau` and
+`cargo test run_generated_bundle -- --ignored` with Luau on PATH to
+exercise the harness and generated code without Studio.

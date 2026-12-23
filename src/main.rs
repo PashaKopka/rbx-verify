@@ -1,4 +1,5 @@
 mod fingerprint;
+mod live;
 mod probe;
 mod report;
 mod runner;
@@ -34,6 +35,8 @@ enum Action {
     Init,
     /// Run named checks or the configured defaults
     Check { names: Vec<String> },
+    /// Prepare live scenarios (blocked until safe Studio control is available)
+    Test { scenario: Option<String> },
     /// Show the latest completed job for this directory
     Status,
     /// Read a retained job report
@@ -63,6 +66,7 @@ struct Config {
     defaults: Option<Vec<String>>,
     timeout_secs: Option<u64>,
     studio: Option<sources::Settings>,
+    live: Option<live::Settings>,
     #[serde(default)]
     checks: BTreeMap<String, Check>,
 }
@@ -181,6 +185,7 @@ fn diagnostics(details: &Value) -> Value {
     json!(items)
 }
 fn execute(action: Option<Action>) -> Result<(u8, Value)> {
+    let mut live_test = None;
     let mut verification = None;
     let names = match action {
         Some(Action::Init) => {
@@ -210,6 +215,10 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
             verification = Some((wait_secs, timeout_secs));
             vec![]
         }
+        Some(Action::Test { scenario }) => {
+            live_test = Some(scenario);
+            vec![]
+        }
         Some(Action::Check { names }) => names,
         None => vec![],
         Some(Action::Probe { .. }) => unreachable!(),
@@ -225,7 +234,14 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
     rerun.extend(names.clone());
     let mut report = json!({"version":1,"job_id":id,"project":env::current_dir()?,"report_path":path,"evidence":"local","rerun":rerun,"checks":[],"artifacts":Vec::<report::Artifact>::new()});
     let mut error_code = 2;
-    let result = if let Some((wait, timeout)) = verification {
+    let result = if let Some(scenario) = live_test {
+        report["rerun"] = json!(["rbx-verify", "test"]);
+        if let Some(name) = &scenario {
+            report["rerun"].as_array_mut().unwrap().push(json!(name));
+        }
+        report["evidence"] = json!("none");
+        live::prepare(&mut report, scenario)
+    } else if let Some((wait, timeout)) = verification {
         report["rerun"] = json!([
             "rbx-verify",
             "verify-sources",
