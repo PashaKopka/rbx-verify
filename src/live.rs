@@ -55,6 +55,14 @@ struct Scenario {
     source: String,
 }
 
+/// Names become file names, so nothing can leave the verification directory.
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 pub fn prepare(
     report: &mut Value,
     selected: Option<String>,
@@ -86,13 +94,7 @@ pub fn prepare(
     );
     let mut seen = HashSet::new();
     for name in &names {
-        ensure!(
-            !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
-            "invalid scenario name {name}"
-        );
+        ensure!(valid_name(name), "invalid scenario name {name}");
         ensure!(seen.insert(name), "duplicate scenario {name}");
     }
     for name in settings.players.keys() {
@@ -979,7 +981,7 @@ fn store(media: &Media, dest: &Path) -> Result<()> {
 }
 
 // Line 1 of the chunk is line 1 of the scenario, so assertion lines stay exact.
-fn bundle(source: &str) -> String {
+pub fn bundle(source: &str) -> String {
     format!(
         "local function scenario() {source}\nend\nlocal function harness()\n{}\nend\nlocal function bundle() return scenario, harness() end\n",
         include_str!("harness.luau")

@@ -1,4 +1,5 @@
 mod capture;
+mod cloud;
 mod fingerprint;
 mod live;
 mod media;
@@ -99,6 +100,11 @@ enum Action {
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
         timeout_secs: u64,
     },
+    /// Optional server checks in a private test experience. Never automatic
+    Cloud {
+        #[command(subcommand)]
+        action: CloudAction,
+    },
     /// Explicit read-only Studio diagnostic
     Probe {
         place: u64,
@@ -110,6 +116,22 @@ enum Action {
         timeout_secs: u64,
     },
 }
+#[derive(Subcommand)]
+enum CloudAction {
+    /// Run one scenario against an already saved place version
+    Run {
+        scenario: String,
+        /// Exact place version to test. The latest version is never assumed
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        version: u64,
+        /// Authorize this one run to send code to Roblox
+        #[arg(long)]
+        allow_cloud: bool,
+        /// Maximum time for throttling and for Roblox's own queue
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        wait_secs: u64,
+    },
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -119,6 +141,7 @@ struct Config {
     studio: Option<sources::Settings>,
     live: Option<live::Settings>,
     visual: Option<visual::Settings>,
+    cloud: Option<cloud::Settings>,
     #[serde(default)]
     checks: BTreeMap<String, Check>,
 }
@@ -268,6 +291,7 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
     let mut capture_request = None;
     let mut live_test = None;
     let mut verification = None;
+    let mut cloud_request = None;
     let names = match action {
         Some(Action::Init) => {
             fs::File::create_new(CONFIG)?.write_all(b"inputs = [\"src\"]\ntimeout_secs = 120\ndefaults = [\"analyze\"]\n\n[checks.analyze]\ncommand = [\"luau-analyze\", \"src\"]\n")?;
@@ -296,6 +320,23 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
             timeout_secs,
         }) => {
             verification = Some((wait_secs, timeout_secs));
+            vec![]
+        }
+        Some(Action::Cloud {
+            action:
+                CloudAction::Run {
+                    scenario,
+                    version,
+                    allow_cloud,
+                    wait_secs,
+                },
+        }) => {
+            cloud_request = Some(cloud::Request {
+                scenario,
+                version,
+                allowed: allow_cloud,
+                wait: wait_secs,
+            });
             vec![]
         }
         Some(Action::Capture { place, seconds }) => {
@@ -356,6 +397,18 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
     let result = if let Some((place, seconds)) = capture_request {
         error_code = 6;
         capture::run(&mut report, place, seconds)
+    } else if let Some(request) = cloud_request {
+        // The printed rerun leaves out --allow-cloud, which is granted per run.
+        report["rerun"] = json!([
+            "rbx-verify",
+            "cloud",
+            "run",
+            request.scenario,
+            "--version",
+            request.version.to_string()
+        ]);
+        report["evidence"] = json!("none");
+        cloud::run(&mut report, &request, &mut error_code)
     } else if let Some((scenario, screenshots, video, visual, wait, verify)) = live_test {
         report["rerun"] = json!(["rbx-verify", if verify { "verify" } else { "test" }]);
         if let Some(name) = &scenario {
@@ -469,6 +522,15 @@ fn main() -> ExitCode {
             }
             for issue in r["issues"].as_array().into_iter().flatten() {
                 println!("  {issue}");
+            }
+        }
+        if let Some(cloud) = r["cloud"].as_object() {
+            println!(
+                "  cloud universe {} place {} version {} submission {}",
+                cloud["universe"], cloud["place"], cloud["version"], cloud["submission"]
+            );
+            for limit in r["limitations"].as_array().into_iter().flatten() {
+                println!("  {}", limit.as_str().unwrap_or_default());
             }
         }
         if let Some(mode) = r["visual_mode"].as_str() {

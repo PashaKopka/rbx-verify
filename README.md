@@ -437,3 +437,76 @@ the desktop. The bridge cannot distinguish a restart between samples with
 identical IDs. This is manual `client_capture` evidence only. It cannot
 establish source freshness, emulator identity or scenario results. The
 private media lookup and retention rules above apply.
+
+## Task 07 — Optional Open Cloud checks
+
+`cloud run` tests server code in a place version you have already saved to a
+private test experience. It runs only when you ask for it. No other command
+uses it, and it never opens Studio or publishes a place.
+
+```toml
+[cloud]
+universe_id = 111                # a dedicated private test experience
+place_id = 222
+production_universes = [333]     # always refused. Write [] if you have none
+key_file = "/path/to/cloud.key"  # optional, your own file with mode 0600
+timeout_secs = 60                # scenario time, 1..285
+```
+
+```sh
+RBX_VERIFY_CLOUD_KEY="$(secret-tool lookup service rbx-verify)" \
+  rbx-verify cloud run rules --version 17 --allow-cloud --json
+```
+
+Cloud tasks load the place without running its scripts, physics or players.
+Scenarios for `rbx-verify test` wait for those, so write separate ones with a
+`cloud` function that requires modules and checks them directly.
+
+```luau
+return {
+    cloud = function(t)
+        local rules = require(game:GetService("ReplicatedStorage").Rules)
+        t:expect("starting balance", rules.startingBalance, 100)
+    end,
+}
+```
+
+- **Authorization.** `--allow-cloud` is needed on every run. The `rerun`
+  field in the report leaves it out.
+- **Target.** Before sending code, the CLI asks Roblox whether the universe is
+  `PRIVATE` and contains the place. Anything else is blocked. It cannot tell
+  whether you listed every production universe, and a private game can still
+  hold real saved data.
+- **Saved data.** The scenario can call DataStores and other services of that
+  test experience, and those writes are real. Keep scenarios read-only.
+- **Key.** Use a key limited to the test experience with the
+  `universe.place.luau-execution-session:write` scope and no DataStore scopes.
+  The CLI reads it from `key_file`, or from `RBX_VERIFY_CLOUD_KEY` if no file
+  is set. Keep the file out of Git and out of `inputs`. The key is sent only to
+  `apis.roblox.com` and removed from reports. Its scopes are not checked.
+- **Provenance.** `cloud` in the report holds the universe, place, version,
+  task path and Roblox's timestamps. The task also reports which place and
+  version it loaded. A mismatch is blocked. If the server gives version 0,
+  `version_confirmed_by` is `endpoint` only.
+- **Retries.** Only a 429 answer is submitted again. After any other failure
+  `submission` is `unknown`, because a task may exist and Roblox documents no
+  way to avoid a duplicate. Reads are retried up to 8 times in a row.
+- **Cancelling.** Roblox documents no cancel call. After Ctrl+C or a timeout a
+  submitted task runs until its own time limit.
+- **Waiting.** `--wait-secs` (default 120) covers other cloud runs by you and
+  throttling, and then applies again to Roblox's queue.
+
+A pass has `evidence` set to `cloud_headless_server`. It says nothing about
+local edits, the client, rendered UI or how anything looks.
+
+Exit codes follow the local checks. Missing authorization, a refused target or
+key, throttling and mismatched provenance are blocked (3).
+
+[Roblox's documentation](https://create.roblox.com/docs/cloud/reference/features/luau-execution)
+on 2026-12-23 listed 10 unfinished tasks per place, 5 minutes per task,
+5 submissions and 200 task reads per minute, 4 MB scripts and results, and
+task data kept for 24 hours. One live run on that date passed, and its server
+reported the requested version. Throttling, failures and timeouts have been
+tested against a mock only.
+
+The offline test of the in-game part needs Lune. Run `lune run tests/cloud.luau`.
