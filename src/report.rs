@@ -9,13 +9,13 @@ use std::{
 
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
 #[serde(rename_all = "snake_case")]
-enum Kind {
+pub enum Kind {
     Screenshot,
     Video,
 }
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
 #[serde(tag = "status", rename_all = "snake_case")]
-enum Availability {
+pub enum Availability {
     Available {
         #[serde(deserialize_with = "absolute")]
         path: PathBuf,
@@ -33,11 +33,34 @@ fn absolute<'de, D: serde::Deserializer<'de>>(d: D) -> Result<PathBuf, D::Error>
 }
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
 pub struct Artifact {
-    kind: Kind,
-    scenario: String,
-    checkpoint: String,
+    pub kind: Kind,
+    pub scenario: String,
+    pub checkpoint: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub caption: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assertions: Vec<Assertion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<MediaMetadata>,
     #[serde(flatten)]
-    availability: Availability,
+    pub availability: Availability,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
+pub struct Assertion {
+    pub name: String,
+    pub expected: Value,
+    pub actual: Value,
+    pub passed: bool,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Debug)]
+pub struct MediaMetadata {
+    pub timestamp_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u64,
+    pub duration_ms: Option<u64>,
 }
 
 pub fn private_dir(runtime: bool) -> Result<PathBuf> {

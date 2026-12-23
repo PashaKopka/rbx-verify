@@ -1,5 +1,6 @@
 mod fingerprint;
 mod live;
+mod media;
 mod probe;
 mod report;
 mod runner;
@@ -36,7 +37,23 @@ enum Action {
     /// Run named checks or the configured defaults
     Check { names: Vec<String> },
     /// Prepare live scenarios (blocked until safe Studio control is available)
-    Test { scenario: Option<String> },
+    Test {
+        scenario: Option<String>,
+        #[arg(long)]
+        screenshots: bool,
+        /// Request a short clip with checkpoint screenshots as fallback
+        #[arg(long)]
+        video: bool,
+    },
+    /// Show retained checkpoint evidence without contacting Studio
+    Screenshot {
+        id: String,
+        checkpoint: String,
+        #[arg(long)]
+        scenario: Option<String>,
+        #[arg(long)]
+        video: bool,
+    },
     /// Show the latest completed job for this directory
     Status,
     /// Read a retained job report
@@ -215,8 +232,26 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
             verification = Some((wait_secs, timeout_secs));
             vec![]
         }
-        Some(Action::Test { scenario }) => {
-            live_test = Some(scenario);
+        Some(Action::Screenshot {
+            id,
+            checkpoint,
+            scenario,
+            video,
+        }) => {
+            return media::lookup(
+                &report::private_dir(false)?,
+                &id,
+                &checkpoint,
+                scenario.as_deref(),
+                video,
+            );
+        }
+        Some(Action::Test {
+            scenario,
+            screenshots,
+            video,
+        }) => {
+            live_test = Some((scenario, screenshots, video));
             vec![]
         }
         Some(Action::Check { names }) => names,
@@ -234,12 +269,15 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
     rerun.extend(names.clone());
     let mut report = json!({"version":1,"job_id":id,"project":env::current_dir()?,"report_path":path,"evidence":"local","rerun":rerun,"checks":[],"artifacts":Vec::<report::Artifact>::new()});
     let mut error_code = 2;
-    let result = if let Some(scenario) = live_test {
+    let result = if let Some((scenario, screenshots, video)) = live_test {
         report["rerun"] = json!(["rbx-verify", "test"]);
         if let Some(name) = &scenario {
             report["rerun"].as_array_mut().unwrap().push(json!(name));
         }
         report["evidence"] = json!("none");
+        if screenshots || video {
+            media::request(&mut report, screenshots, video);
+        }
         live::prepare(&mut report, scenario)
     } else if let Some((wait, timeout)) = verification {
         report["rerun"] = json!([
@@ -263,6 +301,11 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
     report["status"] = json!(status(code));
     report["duration_ms"] = json!(start.elapsed().as_millis());
     report::save(&path, &report)?;
+    if report.get("media_request").is_some()
+        && let Err(e) = media::prune(path.parent().unwrap())
+    {
+        eprintln!("media cleanup failed: {e}");
+    }
     Ok((code, report))
 }
 fn main() -> ExitCode {
@@ -300,6 +343,14 @@ fn main() -> ExitCode {
         );
         if let Some(e) = r["error"].as_str() {
             println!("{e}")
+        }
+        if let Some(reason) = r["media_request"]["reason"].as_str() {
+            println!("  media unavailable ({reason})");
+        }
+        for field in ["markdown", "caption", "path", "reason"] {
+            if let Some(value) = r[field].as_str() {
+                println!("{value}");
+            }
         }
         if r["evidence"] == "studio_edit" {
             println!(

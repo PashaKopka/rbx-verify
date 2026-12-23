@@ -46,4 +46,32 @@ result = run(function(t)
 	pass(t)
 end)
 assert(result.status == "failed" and #result.errors == 1)
+local function purchase(t)
+	t:video("buy", function()
+		t:expect("balance", 10, 10)
+		t:checkpoint("after", "Balance after purchase")
+	end)
+end
+result = run(purchase)
+assert(result.status == "passed" and not result.checkpoints[2].available)
+result = run(purchase, {
+	capture = function(name) assert(name == "after") return "frame" end,
+	beginVideo = function() return "token" end,
+	endVideo = function(token, discard) assert(token == "token" and not discard) return "clip" end,
+})
+assert(result.status == "passed" and result.checkpoints[1].mediaId == "frame")
+assert(result.checkpoints[2].mediaId == "clip" and result.checkpoints[2].assertions[1].passed)
+result = run(function(t)
+	t:video("fail", function() t:expect("balance", 1, 2) end)
+end, {beginVideo = function() return true end, endVideo = function() return "clip" end})
+assert(result.status == "failed" and not result.checkpoints[1].assertions[1].passed)
+local taken, discarded = false, false
+result = run(function(t)
+	t:video("abort", function() taken = true end)
+end, {
+	cancelled = function() return taken end,
+	beginVideo = function() return true end,
+	endVideo = function(_, discard) discarded = discard return "clip" end,
+})
+assert(result.status == "cancelled" and discarded and not result.checkpoints[1].available)
 print("Luau harness checks passed")

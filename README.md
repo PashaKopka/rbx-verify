@@ -204,3 +204,64 @@ and unavailability is recorded independently.
 Run `luau tests/harness.luau` and
 `cargo test run_generated_bundle -- --ignored` with Luau on PATH to
 exercise the harness and generated code without Studio.
+
+## Task 05 — Checkpoint evidence in T3
+
+`rbx-verify test shop --screenshots --json` requests named frames.
+`--video` requests short silent clips and also enables screenshots at
+explicit checkpoints. Neither option enables Play. While the ownership
+and isolation gates are closed, the report records an unavailable
+`media_request`, preserves the flags in `rerun` and leaves `artifacts` empty.
+No Studio, desktop capture or encoder process runs.
+
+In a client scenario, wrap an action in a named video and place checkpoints
+after the assertions they illustrate. Use unique names per kind and scenario.
+
+```luau
+t:video("purchase", function()
+    t:expect("initial balance", t.fixture.balance(), 100)
+    t:checkpoint("before", "Shop before purchase")
+    t.fixture.buy()
+    t:await("purchase reflected", function() return t.fixture.balance() == 90 end)
+    t:expect("remaining balance", t.fixture.balance(), 90)
+    t:checkpoint("after", "Shop after purchase")
+end)
+```
+
+The action runs even without a recorder. A frame references the latest
+assertion and a clip references all assertions inside the action, including
+a failing assertion. Media errors do not change the assertion verdict.
+The owned host must supply only requested callbacks. `capture(name)` and
+`endVideo(token, discard)` return opaque media IDs. `beginVideo(name)` returns
+a recording token. The host must independently stop and discard on takeover
+or timeout, including when Luau never returns. Never trust scenario paths.
+
+For retained evidence, run these from the original project root.
+
+```sh
+rbx-verify screenshot JOB_ID after --scenario shop --json
+rbx-verify screenshot JOB_ID purchase --scenario shop --video --json
+```
+
+Use the returned `markdown` in T3 with the plain-text `caption` and its
+expected/observed results. Link the absolute `path` if inline rendering
+fails. Exit 3 means unavailable evidence. A failed assertion can still
+have available media. Historical lookup does not rerun checks.
+
+The host must write private (0600) files named `JOB_ID.INDEX.png` or
+`JOB_ID.INDEX.mp4` beside the report before committing it. INDEX is the
+zero-based artifact position. Records can include caption, assertion
+snapshots and metadata (timestamp_ms, width, height, bytes, duration_ms).
+Lookup rejects links, unexpected paths, expired files and files over
+20 MiB. Media-requesting runs prune completed, report-listed media after
+seven days or above 500 MiB total, oldest first. Cleanup is opportunistic.
+Reports remain intact. Never upload media or store it in Git.
+
+**Vinegar acceptance gate, still pending.** In an isolated, owned Spinner
+session, confirm the verified client viewport alone is captured, including
+when Studio is obscured or focus changes. Reject any backend that includes
+desktop content, Studio chrome or audio. Check before/after timing, takeover
+and cancellation, PNG embedding and local links in T3. Before enabling
+video, measure frame pacing and scenario overhead with capture off and on,
+bound encoding to 10 seconds, 12 fps, 720p and 20 MiB, and verify MP4
+playback and screenshot fallback. No live backend is enabled yet.

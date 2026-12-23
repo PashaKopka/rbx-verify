@@ -39,14 +39,55 @@ return function(env, loadScenario)
 		})
 		if not passed then error(label .. ": expected " .. tostring(expected) .. ", got " .. tostring(actual), 2) end
 	end
-	function t:checkpoint(name)
+	-- Only the host can resolve opaque IDs to private local files.
+	local function evidence(kind, name, caption, first, ok, id)
+		local available = ok and type(id) == "string" and id ~= ""
+		local assertions = {}
+		for i = first, #result.assertions do
+			table.insert(assertions, result.assertions[i])
+		end
+		table.insert(result.checkpoints, {
+			name = name, kind = kind, caption = caption or name, assertions = assertions,
+			available = available, mediaId = if available then id else nil,
+			reason = if available then nil else "capture_unavailable",
+		})
+	end
+	local function validate(name)
 		guard(name)
 		assert(type(name) == "string" and name:match("%S"), "missing checkpoint name")
-		local ok, path = pcall(env.capture or function() return nil end, name)
-		local available = ok and type(path) == "string" and path ~= ""
-		table.insert(result.checkpoints, {
-			name = name, available = available, path = if available then path else nil,
-		})
+	end
+	function t:checkpoint(name, caption)
+		validate(name)
+		local ok, id = false, nil
+		if env.context == "client" and env.capture then ok, id = pcall(env.capture, name) end
+		guard(name)
+		evidence("screenshot", name, caption, math.max(1, #result.assertions), ok, id)
+	end
+	local recording = false
+	function t:video(name, action, caption)
+		validate(name)
+		assert(not recording, "nested video")
+		recording = true
+		local first = #result.assertions + 1
+		local started, token = false, nil
+		if env.context == "client" and env.beginVideo and env.endVideo then
+			started, token = pcall(env.beginVideo, name)
+		end
+		local success, err = pcall(function()
+			guard(name)
+			action()
+			guard(name)
+		end)
+		local ok, id = false, nil
+		if started and token then
+			local discard = env.cancelled() or env.clock() >= env.deadline
+			ok, id = pcall(env.endVideo, token, discard)
+			if discard then ok = false end
+		end
+		recording = false
+		evidence("video", name, caption, first, ok, id)
+		if not success then error(err, 0) end
+		guard(name)
 	end
 	local function record(ok, err)
 		if not ok then table.insert(result.errors, tostring(err)) end
