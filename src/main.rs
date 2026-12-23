@@ -7,6 +7,7 @@ mod report;
 mod runner;
 mod sources;
 mod studio;
+mod summary;
 mod visual;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
@@ -17,8 +18,9 @@ use std::{
     collections::BTreeMap,
     env, fs,
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
+    sync::atomic::AtomicBool,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -38,6 +40,24 @@ enum Action {
     Init,
     /// Run named checks or the configured defaults
     Check { names: Vec<String> },
+    /// Verify an edit end to end: local checks, Studio sources, owned Play, evidence
+    Verify {
+        scenario: Option<String>,
+        /// Capture named checkpoints. Missing ones block the verdict
+        #[arg(long)]
+        screenshots: bool,
+        /// Also record short clips. A missing clip is a warning
+        #[arg(long)]
+        video: bool,
+        /// Check declared visual rules against the observed layout
+        #[arg(long)]
+        visual: bool,
+        #[arg(long, requires = "visual")]
+        viewport: Option<String>,
+        /// Maximum time waiting for shared Studio access
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
+        wait_secs: u64,
+    },
     /// Run live scenarios in a playtest started and ended by this command
     Test {
         scenario: Option<String>,
@@ -121,37 +141,92 @@ fn status(code: u8) -> &'static str {
         _ => "infrastructure_error",
     }
 }
+/// A validated local check, ready to run.
+struct Planned {
+    name: String,
+    command: Vec<String>,
+    timeout: u64,
+    found: bool,
+}
+impl Config {
+    fn plan_checks(&self, names: Vec<String>) -> Result<Vec<Planned>> {
+        let names = if names.is_empty() {
+            self.defaults
+                .clone()
+                .unwrap_or_else(|| self.checks.keys().cloned().collect())
+        } else {
+            names
+        };
+        ensure!(!names.is_empty(), "no checks selected");
+        let mut plan = Vec::new();
+        for name in names {
+            let spec = self
+                .checks
+                .get(&name)
+                .with_context(|| format!("unknown check {name}"))?;
+            let timeout = spec.timeout_secs.or(self.timeout_secs).unwrap_or(120);
+            ensure!(
+                timeout > 0
+                    && !name.is_empty()
+                    && spec.command.first().is_some_and(|s| !s.is_empty()),
+                "invalid check {name}"
+            );
+            let mut command = spec.command.clone();
+            let executable = which::which(&command[0]);
+            if let Ok(path) = &executable {
+                command[0] = path.to_str().context("non-UTF8 executable")?.to_owned()
+            }
+            plan.push(Planned {
+                name,
+                command,
+                timeout,
+                found: executable.is_ok(),
+            });
+        }
+        Ok(plan)
+    }
+}
+
+fn run_checks(plan: Vec<Planned>, runtime: &Path, cancel: &AtomicBool) -> (u8, Vec<Value>) {
+    let mut code = 0;
+    let mut results = vec![];
+    for item in plan {
+        let start = Instant::now();
+        eprintln!("checking {}", item.name);
+        let (rc, mut details) = if code == 130 {
+            (130, json!({"skip_reason":"cancelled"}))
+        } else if !item.found {
+            (
+                2,
+                json!({"error":format!("missing executable: {}",item.command[0]),"skip_reason":"missing_tool"}),
+            )
+        } else {
+            runner::run(runtime, &item.command, item.timeout, cancel)
+                .unwrap_or_else(|e| (6, json!({"error":e.to_string()})))
+        };
+        details["name"] = json!(item.name);
+        details["command"] = json!(item.command);
+        details["duration_ms"] = json!(start.elapsed().as_millis());
+        details["status"] = json!(if !item.found && rc == 2 {
+            "missing_tool"
+        } else {
+            status(rc)
+        });
+        details["expected"] = json!(0);
+        details["actual"] = details["exit"].clone();
+        details["diagnostics"] = diagnostics(&details);
+        results.push(details);
+        code = code.max(rc);
+    }
+    (code, results)
+}
+
 fn check(report: &mut Value, names: Vec<String>, error_code: &mut u8) -> Result<u8> {
     let raw = fs::read_to_string(CONFIG).context("read rbx-verify.toml in the project root")?;
     let mut config: Config = toml::from_str(&raw)?;
     ensure!(!config.inputs.is_empty(), "inputs cannot be empty");
     config.inputs.push(CONFIG.into());
-    let names = if names.is_empty() {
-        config
-            .defaults
-            .unwrap_or_else(|| config.checks.keys().cloned().collect())
-    } else {
-        names
-    };
-    ensure!(!names.is_empty(), "no checks selected");
-    let mut plan = Vec::new();
-    for name in names {
-        let spec = config
-            .checks
-            .get(&name)
-            .with_context(|| format!("unknown check {name}"))?;
-        let timeout = spec.timeout_secs.or(config.timeout_secs).unwrap_or(120);
-        ensure!(
-            timeout > 0 && !name.is_empty() && spec.command.first().is_some_and(|s| !s.is_empty()),
-            "invalid check {name}"
-        );
-        let mut cmd = spec.command.clone();
-        let executable = which::which(&cmd[0]);
-        if let Ok(path) = &executable {
-            cmd[0] = path.to_str().context("non-UTF8 executable")?.to_owned()
-        }
-        plan.push((name, cmd, timeout, executable.is_ok()));
-    }
+    let plan = config.plan_checks(names)?;
     *error_code = 6;
     let runtime = report::private_dir(true)?;
     let cancel = runner::setup()?;
@@ -166,35 +241,8 @@ fn check(report: &mut Value, names: Vec<String>, error_code: &mut u8) -> Result<
     if fs::read(CONFIG)? != raw.as_bytes() {
         return Ok(4);
     }
-    let mut code = 0;
-    for (name, cmd, timeout, found) in plan {
-        let start = Instant::now();
-        eprintln!("checking {name}");
-        let (rc, mut details) = if code == 130 {
-            (130, json!({"skip_reason":"cancelled"}))
-        } else if !found {
-            (
-                2,
-                json!({"error":format!("missing executable: {}",cmd[0]),"skip_reason":"missing_tool"}),
-            )
-        } else {
-            runner::run(&runtime, &cmd, timeout, &cancel)
-                .unwrap_or_else(|e| (6, json!({"error":e.to_string()})))
-        };
-        details["name"] = json!(name);
-        details["command"] = json!(cmd);
-        details["duration_ms"] = json!(start.elapsed().as_millis());
-        details["status"] = json!(if !found && rc == 2 {
-            "missing_tool"
-        } else {
-            status(rc)
-        });
-        details["expected"] = json!(0);
-        details["actual"] = details["exit"].clone();
-        details["diagnostics"] = diagnostics(&details);
-        report["checks"].as_array_mut().unwrap().push(details);
-        code = code.max(rc);
-    }
+    let (code, results) = run_checks(plan, &runtime, &cancel);
+    report["checks"] = json!(results);
     let stale = Snapshot::default().hash(&config.inputs).ok().as_ref() != Some(&hash)
         || snapshot.changed()?;
     report["stale"] = json!(stale);
@@ -236,6 +284,8 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
                     latest["stale"] = json!(true);
                     latest["status"] = json!("stale");
                     latest["exit_code"] = json!(4);
+                    // The saved summary still states the old verdict.
+                    latest.as_object_mut().unwrap().remove("markdown");
                     return Ok((4, latest));
                 }
             }
@@ -273,7 +323,19 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
             visual,
             wait_secs,
         }) => {
-            live_test = Some((scenario, screenshots, video, visual, wait_secs));
+            live_test = Some((scenario, screenshots, video, visual, wait_secs, false));
+            vec![]
+        }
+        Some(Action::Verify {
+            scenario,
+            screenshots,
+            video,
+            visual,
+            viewport,
+            wait_secs,
+        }) => {
+            let options = visual::Options::request(visual, viewport);
+            live_test = Some((scenario, screenshots, video, options, wait_secs, true));
             vec![]
         }
         Some(Action::Check { names }) => names,
@@ -294,8 +356,8 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
     let result = if let Some((place, seconds)) = capture_request {
         error_code = 6;
         capture::run(&mut report, place, seconds)
-    } else if let Some((scenario, screenshots, video, visual, wait)) = live_test {
-        report["rerun"] = json!(["rbx-verify", "test"]);
+    } else if let Some((scenario, screenshots, video, visual, wait, verify)) = live_test {
+        report["rerun"] = json!(["rbx-verify", if verify { "verify" } else { "test" }]);
         if let Some(name) = &scenario {
             report["rerun"].as_array_mut().unwrap().push(json!(name));
         }
@@ -306,7 +368,14 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
         if screenshots || video || visual.live() {
             media::request(&mut report, screenshots || visual.live(), video);
         }
-        live::prepare(&mut report, scenario, &visual, wait, &mut error_code)
+        live::prepare(
+            &mut report,
+            scenario,
+            &visual,
+            wait,
+            verify,
+            &mut error_code,
+        )
     } else if let Some((wait, timeout)) = verification {
         report["rerun"] = json!([
             "rbx-verify",
@@ -328,6 +397,9 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
     report["exit_code"] = json!(code);
     report["status"] = json!(status(code));
     report["duration_ms"] = json!(start.elapsed().as_millis());
+    if report["rerun"][1] == "verify" {
+        report["markdown"] = json!(summary::markdown(&report));
+    }
     report::save(&path, &report)?;
     if (report.get("media_request").is_some() || report.get("source_job").is_some())
         && let Err(e) = media::prune(path.parent().unwrap())
@@ -363,6 +435,8 @@ fn main() -> ExitCode {
     });
     if cli.json {
         println!("{r}")
+    } else if r["rerun"][1] == "verify" && r["markdown"].is_string() {
+        println!("{}", r["markdown"].as_str().unwrap());
     } else {
         println!(
             "{} {}",

@@ -7,14 +7,19 @@ use std::{
     path::Path,
     process::{Command, Stdio},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
 
+/// One flag per process, so a signal between local checks and Studio is kept.
 pub fn setup() -> Result<Arc<AtomicBool>> {
+    static CANCEL: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+    if let Some(flag) = CANCEL.get() {
+        return Ok(flag.clone());
+    }
     let flag = Arc::new(AtomicBool::new(false));
     for signal in [libc::SIGINT, libc::SIGTERM] {
         signal_hook::flag::register(signal, flag.clone())?;
@@ -24,7 +29,7 @@ pub fn setup() -> Result<Arc<AtomicBool>> {
         unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } == 0,
         "cannot enable child reaping"
     );
-    Ok(flag)
+    Ok(CANCEL.get_or_init(|| flag).clone())
 }
 fn capture(mut pipe: impl Read) -> io::Result<Value> {
     let mut bytes = Vec::new();

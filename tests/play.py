@@ -3,6 +3,7 @@
 import base64, json, os, re, struct, sys, time, zlib
 
 CASE = os.environ["CASE"]
+SLOT = os.path.join(os.environ["XDG_RUNTIME_DIR"], "fake-play")
 state = {"mode": "Edit", "id": None, "polls": 0, "starts": 0, "context": "", "asked": False, "dropped": 0, "lost": []}
 
 
@@ -33,6 +34,13 @@ def verdict(context):
     status = "passed" if good else "failed"
     if CASE == "slow":
         status = "timeout"
+    if CASE == "noshot":
+        for point in points:
+            point.update(available=False, mediaId=None)
+    layout = json.loads(os.environ.get("LAYOUT") or "null")
+    if layout and points:
+        profiles = state["visual"]["after"]["profiles"] if state["visual"] else []
+        points[0]["visual"] = {**layout, "requested_profiles": profiles}
     return {"status": status, "assertions": [check], "checkpoints": points,
             "errors": [] if status == "passed" else ["coins: expected 10, got 9"], "ignored_errors": 0}
 
@@ -46,6 +54,10 @@ def session(cmd, model):
             return {"busy": True}
         state.update(mode="Play", id=cmd["id"], polls=0, asked=False)
         state["starts"] += 1
+        if CASE == "shared":
+            # Fails if any other job's playtest is still open.
+            os.close(os.open(SLOT, os.O_CREAT | os.O_EXCL))
+            time.sleep(0.2)
         if CASE == "takeover_start":
             state["id"] = None
         return {}
@@ -57,6 +69,8 @@ def session(cmd, model):
         return {"isolated": CASE != "leaky", "players": 1}
     if op == "finish":
         assert model == "Server"
+        if CASE == "shared":
+            os.unlink(SLOT)
         state.update(mode="Edit", id=None)
         return {}
     if op == "run":
@@ -80,7 +94,7 @@ def session(cmd, model):
     if state["context"] == "client" and not cmd.get("reply"):
         if CASE == "click":
             return {"request": {"op": "click", "n": 1, "x": 5, "y": 6}}
-        if CASE == "shot" or CASE.startswith("visual"):
+        if CASE in ("shot", "shared", "noshot") or CASE.startswith("visual"):
             return {"request": {"op": "capture", "n": 1, "name": "after"}}
     return {"result": verdict(state["context"])}
 
@@ -123,6 +137,8 @@ def call(name, args):
         return "- Current Studio Mode: " + state["mode"]
     if name == "execute_luau":
         return json.dumps(execute(args))
+    if name == "screen_capture":
+        raise RuntimeError("viewport hidden")
     assert name == "user_mouse_input", name
     return "ok"
 
@@ -140,7 +156,7 @@ for line in sys.stdin:
         result = {"tools": [{"name": "list_roblox_studios"}, {"name": "get_studio_state"}, {
             "name": "execute_luau",
             "inputSchema": {"properties": {"studio_id": {}, "datamodel_type": {}, "code": {}}}}]}
-    elif params["name"] == "screen_capture":
+    elif params["name"] == "screen_capture" and CASE != "noshot":
         result = {"content": [{"type": "image", "data": base64.b64encode(PNG).decode()}]}
     else:
         try:

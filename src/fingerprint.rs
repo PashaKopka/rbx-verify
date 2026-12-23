@@ -11,6 +11,8 @@ pub struct Snapshot {
     watcher: Option<Inotify>,
     // A file input also needs its parent watched for atomic replacements.
     names: HashMap<WatchDescriptor, Vec<PathBuf>>,
+    // Reading events consumes them, so a reverted edit must be remembered.
+    dirty: bool,
 }
 impl Snapshot {
     pub fn start() -> Result<Self> {
@@ -36,7 +38,7 @@ impl Snapshot {
     }
     pub fn changed(&mut self) -> Result<bool> {
         let mut buf = [0; 16384];
-        loop {
+        while !self.dirty {
             match self.watcher.as_mut().unwrap().read_events(&mut buf) {
                 Ok(mut events) => {
                     if events.any(|e| {
@@ -48,13 +50,14 @@ impl Snapshot {
                             })
                         })
                     }) {
-                        return Ok(true);
+                        self.dirty = true;
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                 Err(e) => return Err(e.into()),
             }
         }
+        Ok(true)
     }
     pub fn hash(&mut self, inputs: &[PathBuf]) -> Result<String> {
         let mut hash = blake3::Hasher::new();

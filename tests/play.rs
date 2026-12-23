@@ -29,22 +29,29 @@ fn project(live: &str) -> tempfile::TempDir {
         ),
     )
     .unwrap();
-    let exe = root.join("roblox-studio-mcp");
-    fs::write(&exe, include_str!("play.py")).unwrap();
-    fs::set_permissions(exe, fs::Permissions::from_mode(0o700)).unwrap();
+    // A freshly written copy can be busy while a parallel test forks.
+    std::os::unix::fs::symlink(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/play.py"),
+        root.join("roblox-studio-mcp"),
+    )
+    .unwrap();
     dir
 }
 
 fn command(dir: &tempfile::TempDir, case: &str, args: &[&str]) -> Command {
+    let mut cmd = invoke(dir, case);
+    cmd.args(["test", "--json"]).args(args);
+    cmd
+}
+
+fn invoke(dir: &tempfile::TempDir, case: &str) -> Command {
     let root = dir.path();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rbx-verify"));
     cmd.current_dir(root)
         .env("CASE", case)
         .env("PATH", format!("{}:/usr/bin", root.display()))
         .env("XDG_RUNTIME_DIR", root.join("runtime"))
-        .env("XDG_STATE_HOME", root.join("state"))
-        .args(["test", "--json"])
-        .args(args);
+        .env("XDG_STATE_HOME", root.join("state"));
     cmd
 }
 

@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 read_call() {
-    IFS= read -r line
+    IFS= read -r line || return 1
     printf '%s\n' "$line" >> calls
 }
 reply() {

@@ -23,6 +23,14 @@ pub struct Options {
     from_job: Option<String>,
 }
 impl Options {
+    pub fn request(visual: bool, viewport: Option<String>) -> Self {
+        Self {
+            visual,
+            viewport,
+            simulate: false,
+            from_job: None,
+        }
+    }
     pub fn live(&self) -> bool {
         self.visual && !self.simulate && self.from_job.is_none()
     }

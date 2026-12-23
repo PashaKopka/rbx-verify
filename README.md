@@ -251,6 +251,41 @@ luau tests/harness.luau
 lune run tests/session.luau
 ```
 
+## Verify an edit with one command
+
+After editing, an agent runs one command from the project root.
+
+```sh
+rbx-verify verify shop --screenshots --json
+rbx-verify verify shop --screenshots --video --visual --viewport desktop --json
+```
+
+The project needs `[checks]`, `[studio]` and an isolated `[live]` section.
+`--visual` also needs `[visual]`. Without a scenario name every live scenario
+runs, and a two-player scenario then blocks the verdict.
+
+1. Run the default local checks. If one fails, stop without contacting Studio.
+2. Wait in the shared queue once, for at most `--wait-secs` (default 120).
+3. Confirm the place, Edit mode and that Studio's scripts match the disk.
+   Different scripts are a failure. The command never syncs or publishes them.
+4. Run the scenarios in playtests it owns, end them, and release the queue.
+5. Apply the visual rules to what this job captured and write one report.
+
+One file watcher covers the whole run. An edit, even a reverted one, ends the
+playtest early and exits 4. A manual or taken-over playtest is left alone and
+the run is blocked. Cleanup that cannot be confirmed never passes.
+
+A missing requested screenshot or visual measurement blocks the verdict (3). A
+missing clip, or a checkpoint on the server, is listed in `warnings`. Neither
+changes the scenario's own result in `checks`.
+
+**Reporting.** Post the returned `markdown` in your own thread. It holds the
+verdict, expected and observed values, private evidence paths and the job ID.
+Without `--json` the command prints only that text. Look the job up later by
+its `job_id`, never by the latest job, which may belong to another agent.
+`local` lists the local checks, `queue_ms` the wait, and each entry of
+`checks` its `sources` and `cleanup`.
+
 ## Task 05 — Checkpoint evidence in T3
 
 `rbx-verify test shop --screenshots --json` requests named frames.

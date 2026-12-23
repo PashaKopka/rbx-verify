@@ -60,10 +60,18 @@ pub fn prepare(
     selected: Option<String>,
     options: &crate::visual::Options,
     wait: u64,
+    verify: bool,
     error_code: &mut u8,
 ) -> Result<u8> {
     let raw = fs::read_to_string(CONFIG).context("read rbx-verify.toml")?;
     let config: Config = toml::from_str(&raw)?;
+    let local = if verify {
+        config
+            .plan_checks(vec![])
+            .context("verify needs local [checks]")?
+    } else {
+        vec![]
+    };
     let mut plan = config
         .studio
         .context("missing [studio]")?
@@ -118,7 +126,6 @@ pub fn prepare(
     } else {
         None
     };
-    let run_visual = options.live() && settings.isolated_startup;
     let mut scenarios = vec![];
     for name in &names {
         let file = dir.join(format!("{name}.luau"));
@@ -129,7 +136,7 @@ pub fn prepare(
             "empty scenario {}",
             file.display()
         );
-        if options.visual && !run_visual {
+        if options.visual && !options.live() {
             continue;
         }
         let reason = if !settings.isolated_startup {
@@ -153,17 +160,11 @@ pub fn prepare(
             source,
         });
     }
-    if let Some(visual) = &visual
-        && !run_visual
-    {
-        let code = crate::visual::evaluate(report, options, visual, None)?;
+    if let Some(rules) = visual.as_ref().filter(|_| !options.live()) {
+        let code = crate::visual::evaluate(report, options, rules, None)?;
         if fs::read(CONFIG)? != raw.as_bytes() || snapshot.changed()? {
             report["stale"] = json!(true);
             return Ok(4);
-        }
-        if options.live() {
-            report["blockers"] = json!(["unverified_startup_isolation"]);
-            report["error"] = json!("Visual Play requires isolated_startup.");
         }
         return Ok(code);
     }
@@ -172,17 +173,58 @@ pub fn prepare(
         report["stale"] = json!(true);
         return Ok(4);
     }
+    // Every declared visual rule is reported, even when its scenario never ran.
+    let judge = |report: &mut Value, code: u8| match &visual {
+        Some(rules) => {
+            let mut source = report.clone();
+            source["status"] = json!(crate::status(code));
+            let source = settings.isolated_startup.then_some(&source);
+            crate::visual::evaluate(report, options, rules, source)
+        }
+        None => Ok(0),
+    };
+    if verify {
+        *error_code = 6;
+        let runtime = report::private_dir(true)?;
+        let cancel = crate::runner::setup()?;
+        let clock = Instant::now();
+        let (code, results) = crate::run_checks(local, &runtime, &cancel);
+        report["evidence"] = json!("local");
+        report["local"] = json!({"status":crate::status(code),"checks":results,
+            "duration_ms":clock.elapsed().as_millis()});
+        let stale = snapshot.changed()?;
+        report["stale"] = json!(stale);
+        if stale || code != 0 {
+            let reason = if stale {
+                "stale_inputs"
+            } else {
+                "local_checks_failed"
+            };
+            for check in report["checks"].as_array_mut().unwrap() {
+                check["skip_reason"] = json!(reason);
+            }
+            report["error"] = json!(if stale {
+                "Inputs changed during local checks. Studio was not contacted."
+            } else {
+                "Local checks did not pass. Studio was not contacted."
+            });
+            let code = if stale && code != 130 { 4 } else { code };
+            judge(report, code)?;
+            return Ok(code);
+        }
+        *error_code = 2;
+    }
     if !settings.isolated_startup {
         report["blockers"] = json!(["unverified_startup_isolation"]);
         report["error"] =
             json!("Live execution disabled. The project does not declare [live] isolated_startup.");
-        return Ok(3);
+        return Ok(rank(3, judge(report, 3)?));
     }
     let runnable = |c: &Value| c["skip_reason"] == "not_run";
     if !report["checks"].as_array().unwrap().iter().any(runnable) {
         report["blockers"] = json!(["multiple_clients_unsupported"]);
         report["error"] = json!("The Studio bridge drives one client. Nothing was started.");
-        return Ok(3);
+        return Ok(rank(3, judge(report, 3)?));
     }
     which::which("roblox-studio-mcp").context("missing roblox-studio-mcp")?;
     *error_code = 6;
@@ -196,7 +238,11 @@ pub fn prepare(
         budget,
         report,
         |lease, deadline, cancel, report| {
+            if snapshot.changed()? {
+                return Ok(4);
+            }
             let mut runner = Runner {
+                snapshot: &mut snapshot,
                 bridge: Bridge::open(lease, deadline, cancel)?,
                 plan: &plan,
                 settings: &settings,
@@ -216,7 +262,7 @@ pub fn prepare(
                     runner.bridge.limit(settle + 1);
                     runner.bridge.pause(Duration::from_secs(settle))?;
                 }
-                if snapshot.changed()? {
+                if runner.snapshot.changed()? {
                     return Ok(4);
                 }
                 started = true;
@@ -255,21 +301,66 @@ pub fn prepare(
     {
         code = rank(code, 3);
     }
-    if let Some(visual) = &visual
-        && !matches!(code, 4 | 6 | 130)
-    {
-        let mut source = report.clone();
-        source["status"] = json!(crate::status(code));
-        code = rank(
-            code,
-            crate::visual::evaluate(report, options, visual, Some(&source))?,
-        );
-        if snapshot.changed()? {
-            report["stale"] = json!(true);
-            return Ok(4);
-        }
+    // Studio was released above. The rest only reads what this job kept.
+    code = rank(code, judge(report, code)?);
+    if verify && report["media_request"].is_object() {
+        code = rank(code, coverage(report));
+    }
+    if snapshot.changed()? {
+        report["stale"] = json!(true);
+        code = rank(code, 4);
     }
     Ok(code)
+}
+
+/// Requested evidence is part of a verify verdict. Scenario results stay as
+/// they are, so a missing picture is never reported as a broken game.
+fn coverage(report: &mut Value) -> u8 {
+    let mut code = 0;
+    let mut warnings = vec![];
+    let mut available = false;
+    for a in report["artifacts"].as_array().unwrap() {
+        if a["kind"] == "diff" {
+            continue;
+        }
+        if a["status"] == "available" {
+            available = true;
+            continue;
+        }
+        let name = format!(
+            "{}/{}",
+            a["scenario"].as_str().unwrap_or_default(),
+            a["checkpoint"].as_str().unwrap_or_default()
+        );
+        if a["kind"] == "video" {
+            warnings.push(format!(
+                "Clip {name} is missing ({}).",
+                a["reason"].as_str().unwrap_or("unknown")
+            ));
+        } else if a["context"] == "server" {
+            warnings.push(format!(
+                "Checkpoint {name} is on the server, which has no picture."
+            ));
+        } else {
+            warnings.push(format!("Required screenshot {name} is missing."));
+            code = 3;
+        }
+    }
+    if report["media_request"]["video"] == true
+        && !report["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "video")
+    {
+        warnings.push("No clip was recorded. Wrap the action in t:video.".into());
+    }
+    if !available {
+        warnings.push("No requested evidence was captured.".into());
+        code = 3;
+    }
+    report["warnings"] = json!(warnings);
+    code
 }
 
 // A real failure outranks missing coverage.
@@ -297,6 +388,8 @@ enum Stop {
     Lost(&'static str),
     Blocked(&'static str),
     Timeout(&'static str),
+    /// Inputs changed, so further actions would test something else.
+    Stale,
     Failed(String),
 }
 impl<E: Into<Box<dyn std::error::Error>>> From<E> for Stop {
@@ -314,6 +407,7 @@ enum Phase {
 }
 
 struct Runner<'a> {
+    snapshot: &'a mut Snapshot,
     bridge: Bridge,
     plan: &'a sources::Plan,
     settings: &'a Settings,
@@ -337,10 +431,15 @@ impl Runner<'_> {
         }
         self.bridge.patience = Some(COMMAND_REPLY);
         match verified {
-            Ok(0) => {}
+            Ok(0) => report["checks"][index]["sources"] = json!("matched"),
             // Trailing whitespace cannot change behavior. It stays listed in issues.
-            Ok(1) if harmless(&report["issues"]) => {}
+            Ok(1) if harmless(&report["issues"]) => {
+                report["checks"][index]["sources"] = json!("whitespace_differs");
+            }
             Ok(code) => {
+                if code == 1 {
+                    report["checks"][index]["sources"] = json!("different");
+                }
                 let reason = if code == 1 {
                     "Studio sources differ from disk. See issues.".into()
                 } else {
@@ -367,6 +466,11 @@ impl Runner<'_> {
                     Stop::Lost(text) => (3, text.to_owned(), true),
                     Stop::Blocked(text) => (3, text.to_owned(), false),
                     Stop::Timeout(text) => (5, text.to_owned(), false),
+                    Stop::Stale => (
+                        4,
+                        "Inputs changed during the playtest. It was ended early.".into(),
+                        false,
+                    ),
                     Stop::Failed(text) => (6, text, false),
                 };
                 report["checks"][index]["error"] = json!(text);
@@ -382,7 +486,17 @@ impl Runner<'_> {
         if let Err(e) = self.keep(report, index, &scenario.name) {
             eprintln!("media: {e:#}");
         }
-        (code, lost || cleanup != "ended" || matches!(code, 6 | 130))
+        (
+            code,
+            lost || cleanup != "ended" || matches!(code, 4 | 6 | 130),
+        )
+    }
+
+    fn fresh(&mut self) -> std::result::Result<(), Stop> {
+        match self.snapshot.changed() {
+            Ok(false) => Ok(()),
+            _ => Err(Stop::Stale),
+        }
     }
 
     fn interrupted(&self) -> Option<u8> {
@@ -489,6 +603,7 @@ impl Runner<'_> {
         let mut foreign = None;
         let mut attached = None;
         loop {
+            self.fresh()?;
             let (mode, ready) = self.settled()?;
             match mode.as_str() {
                 "gone" => return Err(Stop::Lost("Studio closed or crashed while starting Play.")),
@@ -540,7 +655,10 @@ impl Runner<'_> {
             };
             worst = rank(worst, code);
             let check = &mut report["checks"][index];
-            let checkpoints = result["checkpoints"].as_array().cloned();
+            let mut checkpoints = result["checkpoints"].as_array().cloned();
+            for point in checkpoints.iter_mut().flatten() {
+                point["context"] = json!(context);
+            }
             check["checkpoints"]
                 .as_array_mut()
                 .unwrap()
@@ -636,6 +754,8 @@ impl Runner<'_> {
             };
             misses = 0;
             answer = Value::Null;
+            // Checked before every action the scenario asks for.
+            self.fresh()?;
             if state["foreign"] == true || state["lost"] == true {
                 return Err(Stop::Lost("Lost the owned playtest. Nothing was stopped."));
             }
@@ -795,7 +915,7 @@ impl Runner<'_> {
                 .context("capture_unavailable")
                 .and_then(|m| store(m, &path));
             let mut artifact = json!({"kind":point["kind"],"scenario":scenario,
-                "checkpoint":point["name"],"caption":point["caption"],
+                "checkpoint":point["name"],"caption":point["caption"],"context":point["context"],
                 "assertions":evidence(&point["assertions"])});
             if !video && point["visual"].is_object() {
                 artifact["visual"] = point["visual"].clone();
