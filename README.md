@@ -1,5 +1,57 @@
 # rbx-verify
 
+## Local checks (Linux, Rust 2024)
+
+Build with `cargo build --locked`. Run the resulting `target/debug/rbx-verify`
+from a trusted project root. `rbx-verify init` creates a starter
+`rbx-verify.toml` without overwriting an existing file. For example, a project
+with a smoke test can use
+
+```toml
+inputs = ["src", "tests"]
+defaults = ["analyze", "smoke"]
+timeout_secs = 120
+
+[checks.analyze]
+command = ["luau-analyze", "src", "tests"]
+
+[checks.smoke]
+command = ["lune", "run", "tests/smoke.luau"]
+timeout_secs = 30
+```
+
+- `rbx-verify` and `rbx-verify check` run defaults in order, or all checks in
+  alphabetical order if defaults are omitted. Use `rbx-verify check smoke`
+  to select a check. Commands run directly with inherited environment and no
+  shell expansion. They have your permissions. Only run trusted configurations.
+- Include all relevant existing source, scenario and dependency paths in
+  `inputs`. Use project-relative files or directories without symlinks.
+  BLAKE3 covers paths and contents including untracked files and the config.
+  Keep generated outputs outside inputs. Linux inotify also flags transient
+  edits during a run. Results describe the shared working directory.
+- Each invocation runs one check at a time. Two advisory locks under
+  `$XDG_RUNTIME_DIR/rbx-verify` (fallback `/tmp/rbx-verify-UID`) limit
+  concurrent checks across callers sharing that runtime directory. The timeout
+  starts after acquiring a slot. SIGINT, SIGTERM and timeouts kill the check's
+  process group. Checks must not daemonize or escape the group.
+- `rbx-verify status` rechecks the fingerprint of the latest completed job
+  by start time in this project. `rbx-verify logs JOB_ID` reads the original
+  report. Reports remain in `$XDG_STATE_HOME/rbx-verify` (default
+  `~/.local/state/rbx-verify`) until manually removed. Treat them as private.
+  Each check retains the first 64 KiB of each stream and its argument array.
+- Add `--json` for one version 1 JSON object on stdout. Progress goes to
+  stderr. Local evidence includes process exit expectations and observed
+  codes, plus file and line diagnostics when recognized. The empty
+  `artifacts` list reserves screenshot and video records with scenario,
+  checkpoint and either an available absolute local path or an unavailable
+  reason. Local commands never initiate Studio calls or capture media.
+
+Check exit codes are 0 passed, 1 failed, 2 configuration or missing tool,
+3 reserved for blocked, 4 stale, 5 timeout, 6 infrastructure and 130 cancelled.
+Cancellation takes priority, followed by stale inputs, then the highest
+remaining check code. Reading a historical report succeeds independently of
+the original outcome. A changed fingerprint makes `status` exit 4.
+
 ## Task 00 — Studio bridge feasibility
 
 **No-go for automated Play on the observed bridge.** The Linux/Vinegar probe
