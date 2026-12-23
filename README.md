@@ -265,3 +265,96 @@ and cancellation, PNG embedding and local links in T3. Before enabling
 video, measure frame pacing and scenario overhead with capture off and on,
 bound encoding to 10 seconds, 12 fps, 720p and 20 MiB, and verify MP4
 playback and screenshot fallback. No live backend is enabled yet.
+
+## Task 06 — Visual regression checks
+
+Add a rule per scenario, checkpoint and profile to the existing live project
+configuration. This illustrative Spinner shop fixture uses viewport pixels.
+Each rectangle is `[left, top, width, height]`. Selectors are exact control
+keys. Supply effective visibility including ancestors and all clipping
+ancestor rectangles. Only listed pairs must be disjoint. Touching edges pass.
+
+```toml
+[visual.profiles]
+phone = [390, 844]
+
+[[visual.checks]]
+scenario = "shop"
+checkpoint = "after"
+profile = "phone"
+require_emulator = true
+required = ["Shop/Buy", "Shop/Balance"]
+separate = [["Shop/Buy", "Shop/Balance"]]
+# Optional pixel comparison settings
+# baseline = "<approved lowercase BLAKE3 digest of PNG bytes>"
+# masks = [[0, 0, 40, 20]]
+# tolerance = 2
+# max_changed = 10
+
+[visual.checks.fixture]
+"Shop/Buy" = { rect = [20, 200, 150, 48], visible = true, clips = [[0, 100, 390, 400]] }
+"Shop/Balance" = { rect = [20, 120, 150, 36], visible = true }
+```
+
+```sh
+rbx-verify test shop --visual --viewport phone --simulate --json
+rbx-verify test shop --visual --viewport phone --json
+rbx-verify test shop --visual --viewport phone --from-job JOB_ID --json
+```
+
+- **Simulation** checks supplied fixture geometry only. It never evaluates
+  Roblox layout code, renders pixels or satisfies live coverage.
+- **Live request** remains blocked until the runner records control geometry.
+- **Replay** verifies a completed live job from this project, place and
+  fingerprint. It reports visual results independently of source assertions.
+  Omit `--viewport` to check all declared rules for selected scenarios.
+  Every selected scenario needs a matching rule. Exit 1 indicates an
+  assertion failure, 2 invalid configuration, 3 missing required evidence
+  and 4 stale sources. Inspect individual checks for mixed outcomes.
+
+The live runner must attach a `visual` object to each task 05 screenshot
+record. Include the observed `profile`, `viewport` pixel pair, `backend`
+(`client` or `emulator`), `stable` boolean and `controls` in the fixture
+format. Sample geometry and capture at the same checkpoint after a bounded
+layout wait. Only mark an emulator profile after independently confirming
+the active device. Plain screenshots and client dimensions cannot establish
+emulation. The observer command does not emit these observations. Replay tests use
+synthetic reports and PNGs.
+
+To enable pixel comparisons, place an explicitly approved private RGB/RGBA
+PNG beside the job reports as `baseline-DIGEST.png` with mode 0600. Set
+`baseline` to its digest before collecting the source job. The CLI never
+updates baselines. Images must match the viewport exactly, up to 16,777,216
+pixels and 20 MiB. A pixel changes when any channel differs by more than
+`tolerance`. Fail above `max_changed` changed pixels. Both default to zero.
+Diff PNGs show changes in white, masks in gray and matches in black.
+Diffs follow task 05 retention. Approved baselines remain private until
+removed by their owner.
+
+## Capture an existing playtest
+
+With one Studio connected, leave Play running with the Client viewport visible.
+Use the intended positive place ID. The command needs `roblox-studio-mcp`
+and FFmpeg with libx264 on PATH.
+
+```sh
+rbx-verify capture 77422247968820
+rbx-verify capture 77422247968820 --seconds 6 --json
+rbx-verify screenshot JOB_ID first
+rbx-verify screenshot JOB_ID last
+rbx-verify screenshot JOB_ID play --video
+```
+
+The default takes one PNG. With `--seconds 1..10`, the CLI also saves the
+last PNG and a silent H.264 MP4 up to 720 pixels tall. It samples Studio's
+Client-only screen_capture tool and uses elapsed times to encode at 10 fps.
+Slow bridge replies mean repeated video frames. The report's `frames` is
+the number of source samples. Use the release build for lower overhead.
+
+The observer uses the shared queue, checks the place, Studio ID and focused
+client after each frame, and discards the sequence on a detected change.
+It never sends input, changes the camera, starts or stops Play, or reads
+the desktop. The bridge cannot distinguish a restart between samples with
+identical IDs. This is manual `client_capture` evidence only. It cannot
+establish source freshness, emulator identity or scenario results. The
+private media lookup and retention rules above apply.

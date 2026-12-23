@@ -44,8 +44,15 @@ impl Bridge {
         let stdout = child.stdout.take().unwrap();
         let (tx, replies) = mpsc::sync_channel(2);
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout.take(4 * 1024 * 1024)).lines() {
-                let Ok(line) = line else { break };
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                let limit = 32 * 1024 * 1024;
+                if !matches!(reader.by_ref().take(limit).read_line(&mut line),Ok(n) if n>0 && n<limit as usize)
+                {
+                    break;
+                }
+
                 let Ok(msg) = serde_json::from_str(&line) else {
                     break;
                 };
@@ -97,7 +104,7 @@ impl Bridge {
         Ok(())
     }
 
-    fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+    pub(crate) fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         self.id += 1;
         self.send(json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params}))?;
         loop {
@@ -119,7 +126,7 @@ impl Bridge {
         }
     }
 
-    fn inspect(&mut self, studio: Option<&str>) -> Result<String> {
+    pub(crate) fn inspect(&mut self, studio: Option<&str>) -> Result<String> {
         let params = match studio {
             None => json!({"name":"list_roblox_studios","arguments":{}}),
             Some(id) => json!({"name":"get_studio_state","arguments":{"studio_id":id}}),
@@ -135,7 +142,7 @@ impl Bridge {
     }
 }
 
-fn probe(place: u64, bridge: &mut Bridge) -> Result<Value> {
+pub(crate) fn initialize(bridge: &mut Bridge) -> Result<Value> {
     let init = bridge.request(
         "initialize",
         json!({"protocolVersion":PROTOCOL,"capabilities":{},
@@ -145,6 +152,10 @@ fn probe(place: u64, bridge: &mut Bridge) -> Result<Value> {
         return Err("unexpected protocol".into());
     }
     bridge.send(json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}))?;
+    Ok(init)
+}
+fn probe(place: u64, bridge: &mut Bridge) -> Result<Value> {
+    let init = initialize(bridge)?;
     let mut schemas = BTreeMap::new();
     let mut params = json!({});
     loop {

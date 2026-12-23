@@ -34,15 +34,30 @@ pub fn lookup(
     scenario: Option<&str>,
     video: bool,
 ) -> Result<(u8, Value)> {
-    let report = report::read(dir, Some(id))?;
+    let job = report::read(dir, Some(id))?;
+    lookup_index(dir, &job, id, checkpoint, scenario, video, None)
+}
+
+pub fn lookup_index(
+    dir: &Path,
+    report: &Value,
+    id: &str,
+    checkpoint: &str,
+    scenario: Option<&str>,
+    video: bool,
+    index: Option<usize>,
+) -> Result<(u8, Value)> {
     ensure!(
         report["job_id"] == id && report["project"] == json!(std::env::current_dir()?),
         "job does not match this project"
     );
     let records: Vec<Artifact> = serde_json::from_value(report["artifacts"].clone())?;
     let kind = if video { Kind::Video } else { Kind::Screenshot };
-    let mut matches = records.iter().enumerate().filter(|(_, a)| {
-        a.kind == kind && a.checkpoint == checkpoint && scenario.is_none_or(|s| a.scenario == s)
+    let mut matches = records.iter().enumerate().filter(|(i, a)| {
+        index.is_none_or(|n| n == *i)
+            && a.kind == kind
+            && a.checkpoint == checkpoint
+            && scenario.is_none_or(|s| a.scenario == s)
     });
     let unavailable = |reason: &str| {
         (

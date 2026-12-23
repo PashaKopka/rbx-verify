@@ -11,7 +11,11 @@ pub struct Settings {
     scenarios: Vec<String>,
 }
 
-pub fn prepare(report: &mut Value, selected: Option<String>) -> Result<u8> {
+pub fn prepare(
+    report: &mut Value,
+    selected: Option<String>,
+    options: &crate::visual::Options,
+) -> Result<u8> {
     let raw = fs::read_to_string(CONFIG).context("read rbx-verify.toml")?;
     let config: Config = toml::from_str(&raw)?;
     let (place, mut inputs) = config
@@ -49,7 +53,7 @@ pub fn prepare(report: &mut Value, selected: Option<String>) -> Result<u8> {
     report["expected_place"] = json!(place);
     report["acquired"] = json!(false);
     report["blockers"] = json!(["unproven_play_ownership", "unverified_startup_isolation"]);
-    for name in names {
+    for name in &names {
         let file = dir.join(format!("{name}.luau"));
         ensure!(file.is_file(), "missing scenario {}", file.display());
         let source = fs::read_to_string(&file)?;
@@ -58,6 +62,9 @@ pub fn prepare(report: &mut Value, selected: Option<String>) -> Result<u8> {
             "empty scenario {}",
             file.display()
         );
+        if options.visual {
+            continue;
+        }
         let chunk = bundle(&source);
         report["checks"].as_array_mut().unwrap().push(json!({
             "name":name, "file":file, "status":"blocked", "required":true,
@@ -65,9 +72,22 @@ pub fn prepare(report: &mut Value, selected: Option<String>) -> Result<u8> {
             "bundle_hash":blake3::hash(chunk.as_bytes()).to_hex().as_str()
         }));
     }
+    let code = if options.visual {
+        crate::visual::evaluate(
+            report,
+            options,
+            config.visual.context("missing [visual]")?,
+            &names,
+        )?
+    } else {
+        3
+    };
     if fs::read(CONFIG)? != raw.as_bytes() || snapshot.changed()? {
         report["stale"] = json!(true);
         return Ok(4);
+    }
+    if options.visual && !options.live() {
+        return Ok(code);
     }
     report["error"] =
         json!("Live execution disabled. Play ownership and isolation before startup are unproven.");

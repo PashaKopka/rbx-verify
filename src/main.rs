@@ -1,3 +1,4 @@
+mod capture;
 mod fingerprint;
 mod live;
 mod media;
@@ -6,6 +7,7 @@ mod report;
 mod runner;
 mod sources;
 mod studio;
+mod visual;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use fingerprint::Snapshot;
@@ -39,11 +41,20 @@ enum Action {
     /// Prepare live scenarios (blocked until safe Studio control is available)
     Test {
         scenario: Option<String>,
+        #[command(flatten)]
+        visual: visual::Options,
         #[arg(long)]
         screenshots: bool,
         /// Request a short clip with checkpoint screenshots as fallback
         #[arg(long)]
         video: bool,
+    },
+    /// Record the visible Client of an existing playtest without controlling Play
+    Capture {
+        place: u64,
+        /// Also encode a silent gameplay clip
+        #[arg(long, value_parser=clap::value_parser!(u64).range(1..=10))]
+        seconds: Option<u64>,
     },
     /// Show retained checkpoint evidence without contacting Studio
     Screenshot {
@@ -84,6 +95,7 @@ struct Config {
     timeout_secs: Option<u64>,
     studio: Option<sources::Settings>,
     live: Option<live::Settings>,
+    visual: Option<visual::Settings>,
     #[serde(default)]
     checks: BTreeMap<String, Check>,
 }
@@ -202,6 +214,7 @@ fn diagnostics(details: &Value) -> Value {
     json!(items)
 }
 fn execute(action: Option<Action>) -> Result<(u8, Value)> {
+    let mut capture_request = None;
     let mut live_test = None;
     let mut verification = None;
     let names = match action {
@@ -232,6 +245,10 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
             verification = Some((wait_secs, timeout_secs));
             vec![]
         }
+        Some(Action::Capture { place, seconds }) => {
+            capture_request = Some((place, seconds));
+            vec![]
+        }
         Some(Action::Screenshot {
             id,
             checkpoint,
@@ -250,8 +267,9 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
             scenario,
             screenshots,
             video,
+            visual,
         }) => {
-            live_test = Some((scenario, screenshots, video));
+            live_test = Some((scenario, screenshots, video, visual));
             vec![]
         }
         Some(Action::Check { names }) => names,
@@ -269,16 +287,22 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
     rerun.extend(names.clone());
     let mut report = json!({"version":1,"job_id":id,"project":env::current_dir()?,"report_path":path,"evidence":"local","rerun":rerun,"checks":[],"artifacts":Vec::<report::Artifact>::new()});
     let mut error_code = 2;
-    let result = if let Some((scenario, screenshots, video)) = live_test {
+    let result = if let Some((place, seconds)) = capture_request {
+        error_code = 6;
+        capture::run(&mut report, place, seconds)
+    } else if let Some((scenario, screenshots, video, visual)) = live_test {
         report["rerun"] = json!(["rbx-verify", "test"]);
         if let Some(name) = &scenario {
             report["rerun"].as_array_mut().unwrap().push(json!(name));
         }
         report["evidence"] = json!("none");
-        if screenshots || video {
-            media::request(&mut report, screenshots, video);
+        if visual.visual {
+            visual.record(&mut report);
         }
-        live::prepare(&mut report, scenario)
+        if screenshots || video || visual.live() {
+            media::request(&mut report, screenshots || visual.live(), video);
+        }
+        live::prepare(&mut report, scenario, &visual)
     } else if let Some((wait, timeout)) = verification {
         report["rerun"] = json!([
             "rbx-verify",
@@ -301,7 +325,7 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
     report["status"] = json!(status(code));
     report["duration_ms"] = json!(start.elapsed().as_millis());
     report::save(&path, &report)?;
-    if report.get("media_request").is_some()
+    if (report.get("media_request").is_some() || report.get("source_job").is_some())
         && let Err(e) = media::prune(path.parent().unwrap())
     {
         eprintln!("media cleanup failed: {e}");
@@ -347,6 +371,11 @@ fn main() -> ExitCode {
         if let Some(reason) = r["media_request"]["reason"].as_str() {
             println!("  media unavailable ({reason})");
         }
+        for a in r["artifacts"].as_array().into_iter().flatten() {
+            if let Some(path) = a["path"].as_str() {
+                println!("  {} {path}", a["checkpoint"]);
+            }
+        }
         for field in ["markdown", "caption", "path", "reason"] {
             if let Some(value) = r[field].as_str() {
                 println!("{value}");
@@ -364,12 +393,24 @@ fn main() -> ExitCode {
                 println!("  {issue}");
             }
         }
+        if let Some(mode) = r["visual_mode"].as_str() {
+            println!("  visual mode {mode}");
+        }
         for c in r["checks"].as_array().into_iter().flatten() {
             println!(
                 "  {} {}",
                 c["name"].as_str().unwrap(),
                 c["status"].as_str().unwrap()
             );
+            if let Some(reason) = c["skip_reason"].as_str() {
+                println!("    {reason}");
+            }
+            for issue in c["issues"].as_array().into_iter().flatten() {
+                println!("    {issue}");
+            }
+            if let Some(path) = c["diff"].as_str() {
+                println!("    diff {path}");
+            }
             for v in [&c["error"], &c["stdout"]["text"], &c["stderr"]["text"]] {
                 if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
                     println!("{s}")

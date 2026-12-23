@@ -11,6 +11,7 @@ use std::{
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Screenshot,
+    Diff,
     Video,
 }
 #[derive(Serialize, Deserialize, PartialEq, Debug)]
