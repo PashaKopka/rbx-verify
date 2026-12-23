@@ -8,6 +8,11 @@ reply() {
     read_call
     printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$1" "$2"
 }
+if [ -n "${QUEUE_TRACE:-}" ]; then
+    echo "start $N" >> "$QUEUE_TRACE"
+    if [ "$CASE" = hang ]; then read_call; read_call; exit; fi
+    /bin/sleep 0.04
+fi
 reply 1 '{"protocolVersion":"2025-06-18"}'
 read_call
 extra=''
@@ -35,5 +40,6 @@ case "$CASE" in
     state_mismatch) mode=Play ;;
 esac
 reply 4 '{"content":[{"type":"text","text":"- Current Studio Mode: '"$mode"'"}]}'
+if [ -n "${QUEUE_TRACE:-}" ]; then echo "end $N" >> "$QUEUE_TRACE"; fi
 list 5
 while read_call; do exit 1; done

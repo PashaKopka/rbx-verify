@@ -1,8 +1,14 @@
-//! Task 00 only. The transport exposes no Play, Luau, log or capture calls.
+//! Read-only Studio diagnostic. The transport exposes no Play, Luau, log or capture calls.
+use crate::studio::{self, POLL, StudioLease};
 use serde_json::{Value, json};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{
     collections::BTreeMap,
     io::{BufRead, BufReader, Read, Write},
+    os::fd::AsRawFd,
     process::{Child, Command, ExitCode, Stdio},
     sync::mpsc::{self, Receiver},
     time::{Duration, Instant},
@@ -12,9 +18,11 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const PROTOCOL: &str = "2025-06-18";
 
 struct Bridge {
+    _lease: StudioLease,
     child: Child,
     replies: Receiver<Value>,
     deadline: Instant,
+    cancel: Arc<AtomicBool>,
     id: u64,
 }
 
@@ -27,7 +35,7 @@ impl Drop for Bridge {
 }
 
 impl Bridge {
-    fn open() -> Result<Self> {
+    fn open(lease: StudioLease, deadline: Instant, cancel: Arc<AtomicBool>) -> Result<Self> {
         let mut child = Command::new("roblox-studio-mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -46,16 +54,46 @@ impl Bridge {
                 }
             }
         });
-        Ok(Self {
+        let bridge = Self {
+            _lease: lease,
             child,
             replies,
-            deadline: Instant::now() + Duration::from_secs(15),
+            deadline,
+            cancel,
             id: 0,
-        })
+        };
+        // A bridge which stops consuming requests must not pin the lease.
+        let fd = bridge.child.stdin.as_ref().unwrap().as_raw_fd();
+        // SAFETY: the live child stdin owns this newly created pipe.
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(bridge)
+    }
+
+    fn remaining(&self) -> Result<Duration> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| "inspection timed out".into())
     }
 
     fn send(&mut self, msg: Value) -> Result<()> {
-        writeln!(self.child.stdin.as_mut().unwrap(), "{msg}")?;
+        let line = format!("{msg}\n");
+        let mut bytes = line.as_bytes();
+        while !bytes.is_empty() {
+            let remaining = self.remaining()?;
+            match self.child.stdin.as_mut().unwrap().write(bytes) {
+                Ok(0) => return Err("bridge pipe closed".into()),
+                Ok(n) => bytes = &bytes[n..],
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(remaining.min(POLL))
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
         Ok(())
     }
 
@@ -63,9 +101,11 @@ impl Bridge {
         self.id += 1;
         self.send(json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params}))?;
         loop {
-            let msg = self
-                .replies
-                .recv_timeout(self.deadline.saturating_duration_since(Instant::now()))?;
+            let msg = match self.replies.recv_timeout(self.remaining()?.min(POLL)) {
+                Ok(msg) => msg,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(e) => return Err(e.into()),
+            };
             if msg["jsonrpc"] != "2.0" {
                 return Err("invalid JSON-RPC response".into());
             }
@@ -95,8 +135,7 @@ impl Bridge {
     }
 }
 
-fn probe(place: u64) -> Result<Value> {
-    let mut bridge = Bridge::open()?;
+fn probe(place: u64, mut bridge: Bridge) -> Result<Value> {
     let init = bridge.request(
         "initialize",
         json!({"protocolVersion":PROTOCOL,"capabilities":{},
@@ -188,22 +227,73 @@ fn probe(place: u64) -> Result<Value> {
     Ok(report)
 }
 
-pub fn main(place: u64) -> ExitCode {
+fn inspect(place: u64, wait: u64, timeout: u64, report: &mut Value) -> Result<u8> {
+    let dir = crate::report::private_dir(true)?;
+    let cancel = crate::runner::setup()?;
+    let start = Instant::now();
+    let deadline = start
+        .checked_add(Duration::from_secs(wait))
+        .ok_or("invalid queue timeout")?;
+    let job = json!({"job_id":report["job_id"],"pid":report["pid"],
+        "project":report["project"],"expected_place":place});
+    let lease = studio::acquire(&dir, &job, deadline, &cancel);
+    report["queue_ms"] = json!(start.elapsed().as_millis());
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(130);
+    }
+    if Instant::now() >= deadline {
+        return Ok(5);
+    }
+    let lease = lease?;
+    report["acquired"] = json!(true);
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(timeout))
+        .ok_or("invalid inspection timeout")?;
+    let result =
+        Bridge::open(lease, deadline, cancel.clone()).and_then(|bridge| probe(place, bridge));
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(130);
+    }
+    if Instant::now() >= deadline {
+        return Ok(5);
+    }
+    match result {
+        Ok(details) => {
+            report
+                .as_object_mut()
+                .unwrap()
+                .extend(details.as_object().unwrap().clone());
+            Ok(1)
+        }
+        Err(e) => {
+            report["error"] = json!(e.to_string());
+            Ok(2)
+        }
+    }
+}
+
+pub fn main(place: u64, wait: u64, timeout: u64) -> ExitCode {
     if place == 0 {
         eprintln!("usage: rbx-verify probe <positive-place-id>");
         return ExitCode::from(2);
-    };
-    match probe(place) {
-        Ok(report) => {
-            println!("{report}");
-            ExitCode::from(1)
-        }
-        Err(e) => {
-            println!(
-                "{}",
-                json!({"live":"no-go","visual":"no-go","error":e.to_string()})
-            );
-            ExitCode::from(2)
-        }
     }
+    let pid = std::process::id();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let mut report = json!({"version":1,"job_id":format!("{}-{pid}",now.as_nanos()),"pid":pid,
+        "project":std::env::current_dir().ok(),"expected_place":place,
+        "live":"no-go","visual":"no-go","acquired":false,"cleanup":"not_required"});
+    let code = inspect(place, wait, timeout, &mut report).unwrap_or_else(|e| {
+        report["error"] = json!(e.to_string());
+        6
+    });
+    report["exit_code"] = json!(code);
+    report["status"] = json!(match code {
+        1 => "no-go",
+        2 => "inspection_error",
+        _ => crate::status(code),
+    });
+    println!("{report}");
+    code.into()
 }

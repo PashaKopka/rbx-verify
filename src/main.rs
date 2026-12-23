@@ -2,6 +2,7 @@ mod fingerprint;
 mod probe;
 mod report;
 mod runner;
+mod studio;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use fingerprint::Snapshot;
@@ -37,7 +38,15 @@ enum Action {
     /// Read a retained job report
     Logs { id: String },
     /// Explicit read-only Studio diagnostic
-    Probe { place: u64 },
+    Probe {
+        place: u64,
+        /// Maximum time waiting for shared Studio access
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
+        wait_secs: u64,
+        /// Total read-only bridge inspection budget
+        #[arg(long, default_value_t = 15, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout_secs: u64,
+    },
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -219,8 +228,13 @@ fn main() -> ExitCode {
         }
         e.exit()
     });
-    if let Some(Action::Probe { place }) = cli.action {
-        return probe::main(place);
+    if let Some(Action::Probe {
+        place,
+        wait_secs,
+        timeout_secs,
+    }) = cli.action
+    {
+        return probe::main(place, wait_secs, timeout_secs);
     }
     let (code, r) = execute(cli.action).unwrap_or_else(|e| {
         (

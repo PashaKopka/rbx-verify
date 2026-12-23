@@ -90,3 +90,24 @@ without restarting Studio, valid and deliberately failing assertions in both
 contexts, exclusion of prior and unrelated logs, and safe takeover handling.
 Verify viewport-only capture separately. None of these live trials ran in
 task 00. No plugin is installed or required by this diagnostic.
+
+## Shared Studio access
+
+Every `probe` joins one FIFO queue across projects using the same user runtime
+directory. Local checks use separate slots. For a shorter wait, run
+`rbx-verify probe 77422247968820 --wait-secs 30 --timeout-secs 10`.
+The defaults are 120 seconds to acquire access and 15 seconds for the entire
+read-only inspection. JSON includes `job_id`, `queue_ms`, `acquired` and
+`exit_code`. Exit 5 indicates a timeout, 6 a coordination error and 130
+cancellation by SIGINT or SIGTERM. The diagnostic retains its original
+exit codes 1 and 2 for a completed no-go and a failed inspection.
+
+Tickets are ordered at registration under the queue lock. The kernel releases
+locks on process exit. The next caller removes abandoned tickets and inspects
+Studio afresh. A suspended process retains its place until it resumes or exits.
+The last holder's metadata in `studio.lock` may be stale. Leave the lock files
+in place and use the same XDG runtime directory for all agents.
+
+The lease only coordinates CLI processes. Manual Play, a changed target or an
+unconfirmed Edit state ends inspection without intervention. Automated Play,
+source sync and conditional cleanup remain disabled pending the task 00 gate.

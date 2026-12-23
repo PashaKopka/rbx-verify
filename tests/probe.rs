@@ -11,6 +11,8 @@ fn run(case: &str, expected: &[&str]) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_rbx-verify"))
         .current_dir(&dir)
         .env("PATH", &dir)
+        .env("XDG_RUNTIME_DIR", &dir)
+        .env_remove("QUEUE_TRACE")
         .env("CASE", case)
         .args(["probe", "42"])
         .output()
