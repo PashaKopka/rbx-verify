@@ -1,0 +1,24 @@
+{
+  "name": "OfflineSTSFixture",
+  "tree": {
+    "$className": "DataModel",
+    "ServerScriptService": {
+      "Fixture": {
+        "$path": "Fixture.server.luau",
+        "Protocol": {
+          "$path": "Protocol.luau"
+        },
+        "$attributes": {
+          "OfflineSTSFixture": true
+        }
+      }
+    },
+    "StarterPlayer": {
+      "StarterPlayerScripts": {
+        "Client": {
+          "$path": "Fixture.client.luau"
+        }
+      }
+    }
+  }
+}

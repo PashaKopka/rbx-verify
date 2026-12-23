@@ -1,0 +1,7 @@
+{
+  "name": "OfflineSTSPlugin",
+  "tree": {
+    "$path": "Launcher.server.luau",
+    "Protocol": { "$path": "Protocol.luau" }
+  }
+}
