@@ -1,4 +1,4 @@
-//! Offline geometry fixtures and replay of private, host-observed checkpoints.
+//! Shared assertions for fixtures, owned Play and retained checkpoints.
 use crate::{media, report};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -134,7 +134,87 @@ fn geometry(rule: &Rule, screen: Rect, layout: &Layout) -> Vec<Value> {
     issues
 }
 
-pub fn evaluate(r: &mut Value, opts: &Options, settings: Settings, names: &[String]) -> Result<u8> {
+impl Settings {
+    pub fn select(mut self, opts: &Options, names: &[String]) -> Result<Self> {
+        self.checks.retain(|rule| {
+            names.contains(&rule.scenario)
+                && opts.viewport.as_ref().is_none_or(|p| p == &rule.profile)
+        });
+        let mut seen = BTreeSet::new();
+
+        for rule in &self.checks {
+            let [w, h] = *self
+                .profiles
+                .get(&rule.profile)
+                .context("unknown visual profile")?;
+            ensure!(
+                w > 0 && h > 0 && u64::from(w) * u64::from(h) <= 16_777_216,
+                "invalid viewport size"
+            );
+            let screen = [0, 0, w as i32, h as i32];
+            ensure!(
+                !rule.profile.is_empty()
+                    && !rule.checkpoint.is_empty()
+                    && seen.insert((&rule.scenario, &rule.profile, &rule.checkpoint)),
+                "empty or duplicate visual checkpoint"
+            );
+            ensure!(
+                !rule.required.is_empty()
+                    && rule
+                        .required
+                        .iter()
+                        .all(|k| k.split('/').all(|part| !part.is_empty()))
+                    && rule.separate.iter().all(|[a, b]| a != b
+                        && rule.required.contains(a)
+                        && rule.required.contains(b)),
+                "invalid visual selectors"
+            );
+            ensure!(
+                rule.masks.iter().all(|m| contains(screen, *m)),
+                "mask outside viewport"
+            );
+            if let Some(hash) = &rule.baseline {
+                ensure!(
+                    blake3::Hash::from_hex(hash).is_ok(),
+                    "expected BLAKE3 baseline digest"
+                );
+            }
+        }
+        for name in names {
+            ensure!(
+                seen.iter().any(|(s, _, _)| *s == name),
+                "no matching visual checks for {name}"
+            );
+        }
+        Ok(self)
+    }
+
+    pub fn observations(&self, scenario: &str) -> Value {
+        let mut points = BTreeMap::<String, (BTreeSet<String>, BTreeSet<String>)>::new();
+        for rule in &self.checks {
+            if rule.scenario == scenario {
+                let (selectors, profiles) = points.entry(rule.checkpoint.clone()).or_default();
+                selectors.extend(rule.required.iter().cloned());
+                profiles.insert(rule.profile.clone());
+            }
+        }
+        Value::Object(
+            points
+                .into_iter()
+                .map(|(key, (selectors, profiles))| {
+                    (key, json!({"selectors":selectors,"profiles":profiles}))
+                })
+                .collect(),
+        )
+    }
+}
+
+pub fn evaluate(
+    r: &mut Value,
+    opts: &Options,
+    settings: &Settings,
+    current: Option<&Value>,
+) -> Result<u8> {
     let dir = report::private_dir(false)?;
     let source = if let Some(id) = &opts.from_job {
         let job = report::read(&dir, Some(id))?;
@@ -160,48 +240,10 @@ pub fn evaluate(r: &mut Value, opts: &Options, settings: Settings, names: &[Stri
     if opts.simulate {
         r["evidence"] = json!("simulated");
     }
-    let mut seen = BTreeSet::new();
     let mut code = 0;
     for rule in &settings.checks {
-        if !names.contains(&rule.scenario)
-            || opts.viewport.as_ref().is_some_and(|p| p != &rule.profile)
-        {
-            continue;
-        }
-        let [w, h] = *settings
-            .profiles
-            .get(&rule.profile)
-            .context("unknown visual profile")?;
-        ensure!(
-            w > 0 && h > 0 && u64::from(w) * u64::from(h) <= 16_777_216,
-            "invalid viewport size"
-        );
+        let [w, h] = settings.profiles[&rule.profile];
         let screen = [0, 0, w as i32, h as i32];
-        ensure!(
-            !rule.profile.is_empty()
-                && !rule.checkpoint.is_empty()
-                && seen.insert((&rule.scenario, &rule.profile, &rule.checkpoint)),
-            "empty or duplicate visual checkpoint"
-        );
-        ensure!(
-            !rule.required.is_empty()
-                && rule.required.iter().all(|k| !k.is_empty())
-                && rule
-                    .separate
-                    .iter()
-                    .all(|[a, b]| a != b && rule.required.contains(a) && rule.required.contains(b)),
-            "invalid visual selectors"
-        );
-        ensure!(
-            rule.masks.iter().all(|m| contains(screen, *m)),
-            "mask outside viewport"
-        );
-        if let Some(hash) = &rule.baseline {
-            ensure!(
-                blake3::Hash::from_hex(hash).is_ok(),
-                "expected BLAKE3 baseline digest"
-            );
-        }
         let mut check = json!({"name":format!("{}/{}/{}",rule.scenario,rule.checkpoint,rule.profile),
             "scenario":rule.scenario,"checkpoint":rule.checkpoint,"profile":rule.profile,"requested":[w,h],"require_emulator":rule.require_emulator,
             "required":true,"evidence":"none","status":"blocked","device_rendered":false});
@@ -212,7 +254,7 @@ pub fn evaluate(r: &mut Value, opts: &Options, settings: Settings, names: &[Stri
                 .as_ref()
                 .context("missing_fixture")
                 .map(|layout| geometry(rule, screen, layout))
-        } else if let Some(job) = &source {
+        } else if let Some(job) = current.or(source.as_ref()) {
             replay(&dir, job, r, &mut check, rule, screen)
         } else {
             Err(anyhow::anyhow!("live_execution_disabled"))
@@ -235,12 +277,6 @@ pub fn evaluate(r: &mut Value, opts: &Options, settings: Settings, names: &[Stri
         }
         r["checks"].as_array_mut().unwrap().push(check);
     }
-    for name in names {
-        ensure!(
-            seen.iter().any(|(s, _, _)| *s == name),
-            "no matching visual checks for {name}"
-        );
-    }
     Ok(code)
 }
 
@@ -255,7 +291,11 @@ fn replay(
     screen: Rect,
 ) -> Result<Vec<Value>> {
     ensure!(
-        job["evidence"] == "live" && (job["status"] == "passed" || job["status"] == "failed"),
+        matches!(job["evidence"].as_str(), Some("studio_play" | "live"))
+            && matches!(
+                job["status"].as_str(),
+                Some("passed" | "failed" | "blocked" | "timeout")
+            ),
         "no_completed_live_evidence"
     );
     let mut matches = job["artifacts"]
@@ -267,7 +307,10 @@ fn replay(
             a["kind"] == "screenshot"
                 && a["scenario"] == rule.scenario
                 && a["checkpoint"] == rule.checkpoint
-                && a["visual"]["profile"] == rule.profile
+                && (a["visual"]["profile"] == rule.profile
+                    || a["visual"]["requested_profiles"]
+                        .as_array()
+                        .is_some_and(|profiles| profiles.iter().any(|p| *p == rule.profile)))
         });
     let (index, a) = matches.next().context("missing_profile_evidence")?;
     ensure!(matches.next().is_none(), "ambiguous_profile_evidence");
@@ -275,10 +318,8 @@ fn replay(
     let size = json!([screen[2], screen[3]]);
     check["observed"] = v["viewport"].clone();
     check["artifact_id"] = json!(index);
-    ensure!(
-        v["stable"] == true && v["viewport"] == size,
-        "unstable_or_wrong_viewport"
-    );
+    ensure!(v["stable"] == true, "unstable_layout");
+    ensure!(v["viewport"] == size, "wrong_viewport");
     ensure!(
         v["backend"] == "emulator" || v["backend"] == "client",
         "unknown_render_backend"
@@ -293,8 +334,13 @@ fn replay(
             "conflicting_image_metadata"
         );
     }
-    let layout: Layout = serde_json::from_value(v["controls"].clone())
-        .context("missing or invalid observed controls")?;
+    // Roblox JSONEncode uses [] for an empty table.
+    let layout: Layout = if v["controls"] == json!([]) {
+        Layout::new()
+    } else {
+        serde_json::from_value(v["controls"].clone())
+            .context("missing or invalid observed controls")?
+    };
     let mut issues = geometry(rule, screen, &layout);
     check["issues"] = json!(issues);
     check["evidence"] = json!("observed_geometry");
@@ -319,7 +365,9 @@ fn replay(
         check["evidence"] = json!("rendered");
         check["device_rendered"] = json!(v["backend"] == "emulator");
         check["backend"] = v["backend"].clone();
-        r["evidence"] = json!("rendered_replay");
+        if r["job_id"] != job["job_id"] {
+            r["evidence"] = json!("rendered_replay");
+        }
         if let Some(hash) = &rule.baseline {
             let expected = decode(
                 &dir.join(format!("baseline-{hash}.png")),

@@ -50,6 +50,7 @@ pub struct Settings {
 }
 
 struct Scenario {
+    observations: Value,
     name: String,
     source: String,
 }
@@ -107,6 +108,17 @@ pub fn prepare(
     report["expected_place"] = json!(plan.place);
     report["pid"] = json!(std::process::id());
     report["acquired"] = json!(false);
+    let visual = if options.visual {
+        Some(
+            config
+                .visual
+                .context("missing [visual]")?
+                .select(options, &names)?,
+        )
+    } else {
+        None
+    };
+    let run_visual = options.live() && settings.isolated_startup;
     let mut scenarios = vec![];
     for name in &names {
         let file = dir.join(format!("{name}.luau"));
@@ -117,7 +129,7 @@ pub fn prepare(
             "empty scenario {}",
             file.display()
         );
-        if options.visual {
+        if options.visual && !run_visual {
             continue;
         }
         let reason = if !settings.isolated_startup {
@@ -133,25 +145,25 @@ pub fn prepare(
             "bundle_hash":blake3::hash(bundle(&source).as_bytes()).to_hex().as_str()
         }));
         scenarios.push(Scenario {
+            observations: visual
+                .as_ref()
+                .map(|v| v.observations(name))
+                .unwrap_or(Value::Null),
             name: name.clone(),
             source,
         });
     }
-    if options.visual {
-        report["blockers"] = json!(["visual_observations_unavailable"]);
-        let code = crate::visual::evaluate(
-            report,
-            options,
-            config.visual.context("missing [visual]")?,
-            &names,
-        )?;
+    if let Some(visual) = &visual
+        && !run_visual
+    {
+        let code = crate::visual::evaluate(report, options, visual, None)?;
         if fs::read(CONFIG)? != raw.as_bytes() || snapshot.changed()? {
             report["stale"] = json!(true);
             return Ok(4);
         }
         if options.live() {
-            report["error"] = json!("Live visual observations are not implemented yet.");
-            return Ok(3);
+            report["blockers"] = json!(["unverified_startup_isolation"]);
+            report["error"] = json!("Visual Play requires isolated_startup.");
         }
         return Ok(code);
     }
@@ -242,6 +254,20 @@ pub fn prepare(
         .any(|c| c["skip_reason"].is_string())
     {
         code = rank(code, 3);
+    }
+    if let Some(visual) = &visual
+        && !matches!(code, 4 | 6 | 130)
+    {
+        let mut source = report.clone();
+        source["status"] = json!(crate::status(code));
+        code = rank(
+            code,
+            crate::visual::evaluate(report, options, visual, Some(&source))?,
+        );
+        if snapshot.changed()? {
+            report["stale"] = json!(true);
+            return Ok(4);
+        }
     }
     Ok(code)
 }
@@ -556,7 +582,7 @@ impl Runner<'_> {
         self.bridge.limit(self.limit + 20);
         let begun = Instant::now();
         let run = json!({"op":"run","id":id,"job":report["job_id"],"scenario":scenario.name,
-            "context":context,"timeout":self.limit,"ignore":self.settings.ignore_errors,
+            "context":context,"visual":scenario.observations,"timeout":self.limit,"ignore":self.settings.ignore_errors,
             "screenshots":wants("screenshots"),"video":wants("video")});
         let reply = loop {
             // The server marker reaches the client a moment after attaching.
@@ -771,6 +797,11 @@ impl Runner<'_> {
             let mut artifact = json!({"kind":point["kind"],"scenario":scenario,
                 "checkpoint":point["name"],"caption":point["caption"],
                 "assertions":evidence(&point["assertions"])});
+            if !video && point["visual"].is_object() {
+                artifact["visual"] = point["visual"].clone();
+                // This transport observes only the active client, never a verified emulator.
+                artifact["visual"]["backend"] = json!("client");
+            }
             match saved {
                 Ok(()) => {
                     artifact["status"] = json!("available");

@@ -21,6 +21,22 @@ local function world(args)
 	local storage, player = node("ReplicatedStorage"), node("Player")
 	local server, private = node("ServerScriptService"), node("ServerStorage")
 	w.storage, w.server = storage, server
+	local gui, screen, panel, button = node("PlayerGui"), node("Shop"), node("Panel"), node("Buy")
+	function player:FindFirstChildOfClass() return gui end
+	function gui:GetChildren() return { screen } end
+	function screen:GetChildren() return { panel } end
+	function panel:GetChildren() return { button } end
+	function screen:IsA(class) return class == "ScreenGui" end
+	screen.Enabled, screen.Parent = true, gui
+	panel.Parent, button.Parent = screen, panel
+	for _, item in { panel, button } do
+		function item:IsA(class) return class == "GuiObject" end
+		item.Visible = true
+		item.AbsolutePosition = { X = 0, Y = 4 }
+		item.AbsoluteSize = { X = 20, Y = 10 }
+	end
+	panel.ClipsDescendants, panel.Visible = true, false
+	w.button = button
 	w.tests = {
 		EditModeActive = true,
 		GetTestArgs = function() return args end,
@@ -37,12 +53,14 @@ local function world(args)
 				IsEdit = function() return side == "edit" end,
 				IsServer = function() return side ~= "client" end,
 			},
+			GuiService = { GetGuiInset = function() return { X = 0, Y = 36 } end },
 			StudioTestService = w.tests, ReplicatedStorage = storage,
 			ServerScriptService = server, ServerStorage = private,
 			Players = { LocalPlayer = player, GetPlayers = function() return { player } end },
 			LogService = { GetLogHistory = function() return w.log end },
 		}
 		local env = {
+			workspace = { CurrentCamera = { ViewportSize = { X = 400, Y = 300 } } },
 			game = { PlaceId = 42, GetService = function(_, name) return assert(services[name], name) end },
 			Enum = { MessageType = { MessageError = "error" } },
 			Instance = { new = function()
@@ -164,4 +182,17 @@ local _, request = finish(w, "client")
 assert(request.op == "capture" and request.name == "after")
 result = finish(w, "client", { n = request.n, value = "0" })
 assert(result.checkpoints[1].available and result.checkpoints[1].mediaId == "0")
+-- Each media ID carries the layout seen on both sides of the host call.
+local path = "Shop/Panel/Buy"
+for _, moving in { false, true } do
+	w = start("return { client = function(t) t:expect('ok', 1, 1) t:checkpoint('after') end }", "client",
+		{ screenshots = true, timeout = 5, visual = { after = { selectors = { path }, profiles = { "desktop" } } } })
+	local _, shot = finish(w, "client")
+	if moving then w.button.AbsolutePosition.X = 1 end
+	result = finish(w, "client", { n = shot.n, value = "0" })
+	local observation = result.checkpoints[1].visual
+	assert(observation.stable == not moving and observation.viewport[1] == 400)
+	local button = observation.controls[path]
+	assert(not button.visible and button.rect[2] == 40 and button.clips[1][3] == 20)
+end
 print("Studio session checks passed")

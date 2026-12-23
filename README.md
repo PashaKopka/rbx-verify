@@ -307,59 +307,63 @@ they show steps, not smooth motion.
 
 ## Task 06 — Visual regression checks
 
-Add a rule per scenario, checkpoint and profile to the existing live project
-configuration. This illustrative Spinner shop fixture uses viewport pixels.
-Each rectangle is `[left, top, width, height]`. Selectors are exact control
-keys. Supply effective visibility including ancestors and all clipping
-ancestor rectangles. Only listed pairs must be disjoint. Touching edges pass.
+Add a rule per scenario, checkpoint and profile to the live configuration.
+This example uses Spinner's startup scenario and the dimensions measured
+in one Studio session. Set the profile to the client size you want to test.
+Selectors are slash-separated child names relative to PlayerGui. Each
+component must be unique among siblings. Rectangles use viewport pixels
+in the order `[left, top, width, height]`.
 
 ```toml
 [visual.profiles]
-phone = [390, 844]
+desktop = [1897, 853]
 
 [[visual.checks]]
-scenario = "shop"
-checkpoint = "after"
-profile = "phone"
-require_emulator = true
-required = ["Shop/Buy", "Shop/Balance"]
-separate = [["Shop/Buy", "Shop/Balance"]]
+scenario = "startup"
+checkpoint = "lobby"
+profile = "desktop"
+required = ["SpinnerLobby/DeskFinder/FindDesk", "SpinnerLobby/DeskFinder/InviteFriends"]
+separate = [["SpinnerLobby/DeskFinder/FindDesk", "SpinnerLobby/DeskFinder/InviteFriends"]]
 # Optional pixel comparison settings
 # baseline = "<approved lowercase BLAKE3 digest of PNG bytes>"
 # masks = [[0, 0, 40, 20]]
 # tolerance = 2
 # max_changed = 10
 
+# Optional offline inputs used only by --simulate
 [visual.checks.fixture]
-"Shop/Buy" = { rect = [20, 200, 150, 48], visible = true, clips = [[0, 100, 390, 400]] }
-"Shop/Balance" = { rect = [20, 120, 150, 36], visible = true }
+"SpinnerLobby/DeskFinder/FindDesk" = { rect = [837, 767, 224, 58], visible = true }
+"SpinnerLobby/DeskFinder/InviteFriends" = { rect = [1073, 767, 224, 58], visible = true }
 ```
 
 ```sh
-rbx-verify test shop --visual --viewport phone --simulate --json
-rbx-verify test shop --visual --viewport phone --json
-rbx-verify test shop --visual --viewport phone --from-job JOB_ID --json
+rbx-verify test startup --visual --viewport desktop --json
+rbx-verify test startup --visual --viewport desktop --from-job JOB_ID --json
+rbx-verify test startup --visual --viewport desktop --simulate --json
 ```
 
-- **Simulation** checks supplied fixture geometry only. It never evaluates
-  Roblox layout code, renders pixels or satisfies live coverage.
-- **Live request** remains blocked. `test` can take checkpoint screenshots,
-  but nothing records the control geometry these rules need yet.
-- **Replay** verifies a completed live job from this project, place and
-  fingerprint. It reports visual results independently of source assertions.
-  Omit `--viewport` to check all declared rules for selected scenarios.
-  Every selected scenario needs a matching rule. Exit 1 indicates an
-  assertion failure, 2 invalid configuration, 3 missing required evidence
-  and 4 stale sources. Inspect individual checks for mixed outcomes.
+- **Live** runs the selected scenarios under the normal isolation and
+  ownership checks. At each named client checkpoint it waits up to eight
+  samples for stable geometry and checks again after the screenshot.
+  It records the viewport, requested profiles, rectangles, visibility and
+  ancestor clips with the frame. Missing controls, hidden ancestors, out-of-bounds
+  rectangles, clipping and overlaps in listed pairs fail. Touching edges pass.
+  Geometry uses axis-aligned rectangles and cannot prove that a different
+  layer isn't covering a control.
+- **Replay** reads a retained visual job with the same project, place and
+  source fingerprint without opening Studio. It checks the original observations
+  against the PNG and reports the source verdict separately. Ordinary captures
+  lack geometry and cannot substitute for visual jobs.
+- **Simulation** uses only the supplied fixtures. Set `visible` to effective
+  visibility and supply `clips` as a list of clipping ancestor rectangles.
 
-The live runner must attach a `visual` object to each task 05 screenshot
-record. Include the observed `profile`, `viewport` pixel pair, `backend`
-(`client` or `emulator`), `stable` boolean and `controls` in the fixture
-format. Sample geometry and capture at the same checkpoint after a bounded
-layout wait. Only mark an emulator profile after independently confirming
-the active device. Plain screenshots and client dimensions cannot establish
-emulation. The observer command does not emit these observations. Replay tests use
-synthetic reports and PNGs.
+Each selected scenario needs a rule. Omit `--viewport` to check all selected
+profiles against the same active client. The CLI does not resize Studio or
+select an emulator. A size mismatch, unstable layout or missing screenshot
+blocks coverage. Set `require_emulator = true` to demand device evidence.
+The current bridge cannot confirm emulator identity, so that requirement stays
+blocked even at matching dimensions. Exit 1 for a failed assertion takes
+precedence over 3 for missing coverage. Inspect individual checks for both.
 
 To enable pixel comparisons, place an explicitly approved private RGB/RGBA
 PNG beside the job reports as `baseline-DIGEST.png` with mode 0600. Set

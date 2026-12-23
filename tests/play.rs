@@ -245,3 +245,70 @@ fn cancellation_ends_the_owned_session() {
     assert_eq!(report["checks"][0]["cleanup"], "ended");
     assert_eq!(commands(&dir).last().unwrap(), "finish");
 }
+
+#[test]
+fn visual_checks_use_the_owned_screenshot_and_replay_without_studio() {
+    let settings = format!(
+        r#"{ONE}
+[visual.profiles]
+desktop=[4,4]
+phone=[2,4]
+emulated=[4,4]
+{}"#,
+        ["desktop", "phone", "emulated"]
+            .map(|profile| format!(
+                r#"
+[[visual.checks]]
+scenario="shop"
+checkpoint="after"
+profile="{profile}"
+required=["Shop/Buy"]
+require_emulator={}
+"#,
+                profile == "emulated"
+            ))
+            .join("")
+    );
+    let args = ["--visual", "--viewport", "desktop"];
+    let job = run("visual", &settings, &args, 0);
+    assert_eq!(job.report["evidence"], "studio_play");
+    assert_eq!(job.report["checks"][0]["cleanup"], "ended");
+    let check = &job.report["checks"][1];
+    assert_eq!(check["path"], job.report["artifacts"][0]["path"]);
+    assert_eq!(check["evidence"], "rendered");
+    assert_eq!(check["device_rendered"], false);
+    let output = command(&job.dir, "crash", &args)
+        .args(["--from-job", job.report["job_id"].as_str().unwrap()])
+        .output()
+        .unwrap();
+    let replay: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(output.status.success(), "{replay}");
+    assert_eq!(replay["checks"][0], *check);
+    assert_eq!(replay["acquired"], false);
+    assert_eq!(commands(&job.dir), job.commands);
+    let missing = run("visual_missing", &settings, &args, 1);
+    assert_eq!(
+        missing.report["checks"][1]["issues"][0]["reason"],
+        "missing"
+    );
+    assert_eq!(missing.report["checks"][0]["status"], "passed");
+    let unstable = run("visual_unstable", &settings, &args, 3);
+    assert_eq!(
+        unstable.report["checks"][1]["skip_reason"],
+        "unstable_layout"
+    );
+    let all = run("visual", &settings, &["--visual"], 3);
+    assert_eq!(all.report["checks"][2]["skip_reason"], "wrong_viewport");
+    assert_eq!(
+        all.report["checks"][3]["skip_reason"],
+        "emulator_unavailable"
+    );
+    assert_eq!(count(&all, "start"), 1);
+    let bad = run(
+        "visual",
+        &settings,
+        &["--visual", "--viewport", "unknown"],
+        2,
+    );
+    assert!(bad.commands.is_empty());
+}

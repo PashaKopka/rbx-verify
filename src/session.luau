@@ -119,6 +119,76 @@ if cmd.context == "client" then
 	end
 end
 
+-- Measure PlayerGui paths in viewport pixels. AbsolutePosition uses the
+-- inset-relative input origin, including for screens that ignore the inset.
+local function measure(selectors)
+	local root = game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	local size = workspace.CurrentCamera.ViewportSize
+	local inset = game:GetService("GuiService"):GetGuiInset()
+	local function rect(node)
+		local pos, extent = node.AbsolutePosition, node.AbsoluteSize
+		return { math.round(pos.X + inset.X), math.round(pos.Y + inset.Y),
+			math.round(extent.X), math.round(extent.Y) }
+	end
+	local controls = {}
+	for _, path in selectors do
+		local target = root
+		for _, name in string.split(path, "/") do
+			if not target then break end
+			local match
+			for _, child in target:GetChildren() do
+				if child.Name == name then
+					assert(not match, "ambiguous visual selector " .. path)
+					match = child
+				end
+			end
+			target = match
+		end
+		if not target or not target:IsA("GuiObject") then continue end
+		local visible, screen, clips = true, false, {}
+		local node = target
+		while node and node ~= root do
+			if node:IsA("ScreenGui") then
+				screen = true
+				visible = visible and node.Enabled
+			elseif node:IsA("GuiObject") then
+				visible = visible and node.Visible
+				if node:IsA("CanvasGroup") and node.GroupTransparency >= 1 then visible = false end
+				if node ~= target and node.ClipsDescendants then table.insert(clips, rect(node)) end
+			end
+			node = node.Parent
+		end
+		controls[path] = { rect = rect(target), visible = visible and screen, clips = clips }
+	end
+	return { viewport = { math.round(size.X), math.round(size.Y) }, controls = controls }
+end
+
+local observations = {}
+local function capture(name)
+	local rule = cmd.visual and cmd.visual[name]
+	if not rule then return host("capture", { name = name }) end
+	local function snapshot() return measure(rule.selectors) end
+	local function sample()
+		local previous = snapshot()
+		for _ = 1, 8 do
+			if os.clock() >= deadline then break end
+			task.wait(0.04)
+			local current = snapshot()
+			if http:JSONEncode(current) == http:JSONEncode(previous) then return current, true end
+			previous = current
+		end
+		return previous, false
+	end
+	local ok, before, stable = pcall(sample)
+	local id = host("capture", { name = name })
+	local afterOk, after = pcall(snapshot)
+	local observed = if ok then before else {}
+	observed.stable = ok and stable and afterOk and http:JSONEncode(before) == http:JSONEncode(after)
+	observed.requested_profiles = rule.profiles
+	observations[id] = observed
+	return id
+end
+
 local log = game:GetService("LogService")
 local since = os.time() - math.ceil(time()) - 1
 local ignored = 0
@@ -162,7 +232,7 @@ task.spawn(function()
 		job = cmd.job, session = cmd.id, scenario = cmd.scenario, context = cmd.context,
 		clock = os.clock, deadline = deadline, wait = task.wait, fixture = fixture,
 		cancelled = function() return box.Parent == nil end, errors = errors,
-		capture = if cmd.screenshots then function(name) return host("capture", { name = name }) end else nil,
+		capture = if cmd.screenshots then capture else nil,
 		beginVideo = if cmd.video then function(name) return host("begin_video", { name = name }) end else nil,
 		endVideo = if cmd.video then function(token, discard)
 			return host("end_video", { token = token, discard = discard })
@@ -172,7 +242,10 @@ task.spawn(function()
 		result = { status = "failed", assertions = {}, checkpoints = {}, errors = { tostring(result) } }
 	end
 	clean(result.assertions)
-	for _, item in result.checkpoints do clean(item.assertions) end
+	for _, item in result.checkpoints do
+		clean(item.assertions)
+		if item.kind == "screenshot" then item.visual = observations[item.mediaId] end
+	end
 	result.ignored_errors = ignored
 	box:SetAttribute("Result", http:JSONEncode(result))
 end)

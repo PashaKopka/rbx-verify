@@ -21,6 +21,15 @@ def verdict(context):
     if context == "client":
         points = [{"name": "after", "kind": "screenshot", "caption": "After", "assertions": [check],
                    "available": True, "mediaId": "0"}]
+        if CASE.startswith("visual"):
+            config = state["visual"]["after"]
+            assert config["selectors"] == ["Shop/Buy"]
+            points[0]["visual"] = {
+                "requested_profiles": config["profiles"], "viewport": [4, 4],
+                "stable": CASE != "visual_unstable",
+                "controls": [] if CASE == "visual_missing" else {
+                    "Shop/Buy": {"rect": [0, 0, 3, 3], "visible": True}},
+            }
     status = "passed" if good else "failed"
     if CASE == "slow":
         status = "timeout"
@@ -51,7 +60,7 @@ def session(cmd, model):
         state.update(mode="Edit", id=None)
         return {}
     if op == "run":
-        state.update(context=cmd["context"], polls=0)
+        state.update(context=cmd["context"], polls=0, visual=cmd.get("visual"))
         return {"absent": True} if CASE == "client_only" and cmd["context"] == "server" else {}
     assert op == "poll" and cmd["context"] == state["context"]
     state["polls"] += 1
@@ -71,7 +80,7 @@ def session(cmd, model):
     if state["context"] == "client" and not cmd.get("reply"):
         if CASE == "click":
             return {"request": {"op": "click", "n": 1, "x": 5, "y": 6}}
-        if CASE == "shot":
+        if CASE == "shot" or CASE.startswith("visual"):
             return {"request": {"op": "capture", "n": 1, "name": "after"}}
     return {"result": verdict(state["context"])}
 
