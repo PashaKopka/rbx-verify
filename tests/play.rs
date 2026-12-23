@@ -1,0 +1,247 @@
+//! Owned Play sessions against a fake Studio. The generic Stop is never allowed.
+use serde_json::Value;
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+struct Job {
+    dir: tempfile::TempDir,
+    report: Value,
+    commands: Vec<String>,
+}
+
+fn project(live: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::create_dir(root.join("verification")).unwrap();
+    fs::write(root.join("src/Shared.luau"), "return {}").unwrap();
+    for name in ["shop", "duo"] {
+        fs::write(root.join(format!("verification/{name}.luau")), "return {}").unwrap();
+    }
+    fs::write(
+        root.join("rbx-verify.toml"),
+        format!(
+            "inputs = [\"src\"]\n[studio]\nplace_id = 42\n[studio.mappings]\nReplicatedStorage = \"src\"\n[live]\nsettle_secs = 0\ntimeout_secs = 1\n{live}"
+        ),
+    )
+    .unwrap();
+    let exe = root.join("roblox-studio-mcp");
+    fs::write(&exe, include_str!("play.py")).unwrap();
+    fs::set_permissions(exe, fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
+fn command(dir: &tempfile::TempDir, case: &str, args: &[&str]) -> Command {
+    let root = dir.path();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rbx-verify"));
+    cmd.current_dir(root)
+        .env("CASE", case)
+        .env("PATH", format!("{}:/usr/bin", root.display()))
+        .env("XDG_RUNTIME_DIR", root.join("runtime"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .args(["test", "--json"])
+        .args(args);
+    cmd
+}
+
+fn commands(dir: &tempfile::TempDir) -> Vec<String> {
+    let calls = fs::read_to_string(dir.path().join("calls")).unwrap_or_default();
+    calls
+        .lines()
+        .filter_map(|line| {
+            let call: Value = serde_json::from_str(line).unwrap();
+            assert_ne!(call["params"]["name"], "start_stop_play");
+            if call["params"]["name"] == "user_mouse_input" {
+                return Some("mouse".into());
+            }
+            let code = call["params"]["arguments"]["code"].as_str()?;
+            let start = code.find("local cmd = ")?;
+            let json = &code[start..code[start..].find('\n')? + start];
+            let json = &json[json.find('{')?..=json.rfind('}')?];
+            let cmd: Value = serde_json::from_str(json).unwrap();
+            Some(cmd["op"].as_str().unwrap().to_owned())
+        })
+        .collect()
+}
+
+const ONE: &str = "isolated_startup = true\nscenarios = [\"shop\"]";
+
+fn run(case: &str, live: &str, args: &[&str], code: i32) -> Job {
+    let dir = project(live);
+    let output = command(&dir, case, args).output().unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(code), "{case}: {report}");
+    let commands = commands(&dir);
+    Job {
+        dir,
+        report,
+        commands,
+    }
+}
+fn count(job: &Job, op: &str) -> usize {
+    job.commands.iter().filter(|c| *c == op).count()
+}
+
+#[test]
+fn runs_both_contexts_and_ends_its_own_session() {
+    let job = run("ok", ONE, &[], 0);
+    let check = &job.report["checks"][0];
+    assert_eq!(check["status"], "passed");
+    assert_eq!(check["cleanup"], "ended");
+    assert_eq!(check["contexts"][0]["context"], "server");
+    assert_eq!(check["contexts"][1]["context"], "client");
+    assert_eq!(job.report["evidence"], "studio_play");
+    assert_eq!(
+        job.commands,
+        ["start", "attach", "run", "poll", "run", "poll", "finish"]
+    );
+    let spaced = run("whitespace", ONE, &[], 0);
+    assert_eq!(spaced.report["issues"][0]["trailing_whitespace_only"], true);
+    assert_eq!(
+        run("client_only", ONE, &[], 0).report["checks"][0]["contexts"][0]["context"],
+        "client"
+    );
+}
+
+#[test]
+fn never_starts_or_stops_beside_manual_play() {
+    for case in ["manual", "unsynced", "busy"] {
+        let job = run(case, ONE, &[], if case == "unsynced" { 1 } else { 3 });
+        assert_eq!(count(&job, "start"), usize::from(case == "busy"), "{case}");
+        assert_eq!(count(&job, "finish"), 0, "{case}");
+    }
+}
+
+#[test]
+fn takeover_is_left_alone_and_stops_the_queue_of_scenarios() {
+    let two = "isolated_startup = true\nscenarios = [\"shop\", \"duo\"]";
+    for case in ["takeover", "takeover_start", "user_stop"] {
+        let job = run(case, two, &[], 3);
+        assert_eq!(count(&job, "start"), 1, "{case}");
+        assert_eq!(job.report["checks"][1]["skip_reason"], "not_run");
+        let expected = if case == "user_stop" {
+            "ended"
+        } else {
+            "left_alone"
+        };
+        assert_eq!(job.report["checks"][0]["cleanup"], expected, "{case}");
+    }
+}
+
+#[test]
+fn failures_and_missing_coverage_never_pass() {
+    let job = run("wrong_reward", ONE, &[], 1);
+    let check = &job.report["checks"][0];
+    assert_eq!(check["contexts"][1]["assertions"][0]["actual"], 9);
+    assert!(check["error"].as_str().unwrap().contains("expected 10"));
+    assert_eq!(check["cleanup"], "ended");
+
+    assert_eq!(
+        run("slow", ONE, &[], 5).report["checks"][0]["cleanup"],
+        "ended"
+    );
+    // The bridge died with the session open. Only the in-session watchdog is left.
+    assert_eq!(
+        run("crash", ONE, &[], 6).report["checks"][0]["cleanup"],
+        "unconfirmed"
+    );
+
+    let duo = "isolated_startup = true\nscenarios = [\"shop\", \"duo\"]\nplayers = { duo = 2 }";
+    let job = run("ok", duo, &[], 3);
+    assert_eq!(job.report["checks"][0]["status"], "passed");
+    assert_eq!(
+        job.report["checks"][1]["skip_reason"],
+        "multiple_clients_unsupported"
+    );
+    assert_eq!(run("wrong_reward", duo, &[], 1).report["status"], "failed");
+    assert!(run("ok", duo, &["duo"], 3).commands.is_empty());
+}
+
+#[test]
+fn undeclared_or_unattested_isolation_runs_nothing() {
+    let job = run("ok", "scenarios = [\"shop\"]", &[], 3);
+    assert!(!job.dir.path().join("calls").exists());
+}
+
+#[test]
+fn unattested_isolation_ends_the_session_without_running() {
+    let job = run("leaky", ONE, &[], 3);
+    assert_eq!((count(&job, "run"), count(&job, "finish")), (0, 1));
+}
+
+#[test]
+fn input_and_requested_evidence() {
+    assert_eq!(count(&run("click", ONE, &[], 0), "mouse"), 1);
+    let job = run("shot", ONE, &["--screenshots"], 0);
+    let shot = &job.report["artifacts"][0];
+    assert_eq!(shot["status"], "available");
+    assert_eq!(shot["assertions"][0]["passed"], true);
+    let file = fs::metadata(shot["path"].as_str().unwrap()).unwrap();
+    assert_eq!(file.permissions().mode() & 0o777, 0o600);
+    // Unrequested evidence is never captured.
+    assert!(
+        run("ok", ONE, &[], 0).report["artifacts"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn survives_a_brief_bridge_dropout() {
+    let job = run("dropout", ONE, &[], 0);
+    assert_eq!(job.report["checks"][0]["cleanup"], "ended");
+    assert_eq!(count(&job, "start"), 1);
+    assert_eq!(count(&job, "finish"), 1);
+}
+
+#[test]
+fn lost_replies_never_hang_or_start_twice() {
+    // Each case waits out one lost reply, so run them side by side.
+    std::thread::scope(|scope| {
+        for case in [
+            "lost_start",
+            "lost_attach",
+            "lost_run",
+            "lost_poll",
+            "lost_finish",
+        ] {
+            scope.spawn(move || {
+                let job = run(case, ONE, &[], 0);
+                assert_eq!(job.report["checks"][0]["cleanup"], "ended", "{case}");
+                assert_eq!(count(&job, "start"), 1, "{case}");
+            });
+        }
+    });
+}
+
+#[test]
+fn cancellation_ends_the_owned_session() {
+    let dir = project(ONE);
+    let config = dir.path().join("rbx-verify.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        text.replace("timeout_secs = 1\n", "timeout_secs = 60\n"),
+    )
+    .unwrap();
+    let child = command(&dir, "hang", &[])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !commands(&dir).iter().any(|c| c == "poll") {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    let output = child.wait_with_output().unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(130), "{report}");
+    assert_eq!(report["checks"][0]["cleanup"], "ended");
+    assert_eq!(commands(&dir).last().unwrap(), "finish");
+}

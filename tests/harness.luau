@@ -74,4 +74,11 @@ end, {
 	endVideo = function(_, discard) discarded = discard return "clip" end,
 })
 assert(result.status == "cancelled" and discarded and not result.checkpoints[1].available)
+result = run(function(t)
+	t:expect("before", true, true)
+	t:await("one step", function() return false end, 0.2)
+end, {deadline = 1000})
+assert(result.status == "timeout" and result.errors[1] == "timeout waiting for one step")
+result = run(function(t) t:expect("balance", 1, 2) end, {capture = function(name) return name end})
+assert(result.status == "failed" and result.checkpoints[1].mediaId == "failure")
 print("Luau harness checks passed")

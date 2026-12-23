@@ -38,7 +38,7 @@ enum Action {
     Init,
     /// Run named checks or the configured defaults
     Check { names: Vec<String> },
-    /// Prepare live scenarios (blocked until safe Studio control is available)
+    /// Run live scenarios in a playtest started and ended by this command
     Test {
         scenario: Option<String>,
         #[command(flatten)]
@@ -48,6 +48,9 @@ enum Action {
         /// Request a short clip with checkpoint screenshots as fallback
         #[arg(long)]
         video: bool,
+        /// Maximum time waiting for shared Studio access
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
+        wait_secs: u64,
     },
     /// Record the visible Client of an existing playtest without controlling Play
     Capture {
@@ -268,8 +271,9 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
             screenshots,
             video,
             visual,
+            wait_secs,
         }) => {
-            live_test = Some((scenario, screenshots, video, visual));
+            live_test = Some((scenario, screenshots, video, visual, wait_secs));
             vec![]
         }
         Some(Action::Check { names }) => names,
@@ -290,7 +294,7 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
     let result = if let Some((place, seconds)) = capture_request {
         error_code = 6;
         capture::run(&mut report, place, seconds)
-    } else if let Some((scenario, screenshots, video, visual)) = live_test {
+    } else if let Some((scenario, screenshots, video, visual, wait)) = live_test {
         report["rerun"] = json!(["rbx-verify", "test"]);
         if let Some(name) = &scenario {
             report["rerun"].as_array_mut().unwrap().push(json!(name));
@@ -302,7 +306,7 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
         if screenshots || video || visual.live() {
             media::request(&mut report, screenshots || visual.live(), video);
         }
-        live::prepare(&mut report, scenario, &visual)
+        live::prepare(&mut report, scenario, &visual, wait, &mut error_code)
     } else if let Some((wait, timeout)) = verification {
         report["rerun"] = json!([
             "rbx-verify",

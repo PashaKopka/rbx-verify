@@ -1,4 +1,4 @@
-//! Read-only Studio diagnostic. Only verify-sources may request the fixed Edit reader.
+//! Studio bridge transport and the read-only diagnostic.
 use crate::studio::{self, POLL, StudioLease};
 use serde_json::{Value, json};
 use std::sync::{
@@ -16,6 +16,8 @@ use std::{
 
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const PROTOCOL: &str = "2025-06-18";
+/// A reply lost with a dropped Studio connection never arrives.
+pub(crate) const NO_REPLY: &str = "Studio did not answer";
 
 pub(crate) struct Bridge {
     _lease: StudioLease,
@@ -24,6 +26,10 @@ pub(crate) struct Bridge {
     deadline: Instant,
     cancel: Arc<AtomicBool>,
     id: u64,
+    target: Option<Value>,
+    cleaning: bool,
+    /// Longest wait for one reply, for callers that can safely ask again.
+    pub(crate) patience: Option<Duration>,
 }
 
 impl Drop for Bridge {
@@ -68,6 +74,9 @@ impl Bridge {
             deadline,
             cancel,
             id: 0,
+            target: None,
+            cleaning: false,
+            patience: None,
         };
         // A bridge which stops consuming requests must not pin the lease.
         let fd = bridge.child.stdin.as_ref().unwrap().as_raw_fd();
@@ -78,8 +87,32 @@ impl Bridge {
         Ok(bridge)
     }
 
+    /// Bound the next phase of a longer live job.
+    pub(crate) fn limit(&mut self, seconds: u64) {
+        self.deadline = Instant::now() + Duration::from_secs(seconds);
+        self.cleaning = false;
+    }
+
+    /// Let cleanup of an owned session finish after a cancellation or timeout.
+    pub(crate) fn begin_cleanup(&mut self, seconds: u64) {
+        self.limit(seconds);
+        self.cleaning = true;
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn pause(&self, duration: Duration) -> Result<()> {
+        let end = Instant::now() + duration;
+        while let Some(left) = end.checked_duration_since(Instant::now()) {
+            std::thread::sleep(self.remaining()?.min(left).min(POLL));
+        }
+        Ok(())
+    }
+
     fn remaining(&self) -> Result<Duration> {
-        if self.cancel.load(Ordering::Relaxed) {
+        if self.cancelled() && !self.cleaning {
             return Err("cancelled".into());
         }
         self.deadline
@@ -107,16 +140,26 @@ impl Bridge {
     pub(crate) fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         self.id += 1;
         self.send(json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params}))?;
+        let sent = Instant::now();
         loop {
             let msg = match self.replies.recv_timeout(self.remaining()?.min(POLL)) {
                 Ok(msg) => msg,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if self.patience.is_some_and(|limit| sent.elapsed() > limit) {
+                        return Err(NO_REPLY.into());
+                    }
+                    continue;
+                }
                 Err(e) => return Err(e.into()),
             };
             if msg["jsonrpc"] != "2.0" {
                 return Err("invalid JSON-RPC response".into());
             }
             if msg.get("id").is_none() && msg["method"].is_string() {
+                continue;
+            }
+            // A cancelled or timed out request may still answer during cleanup.
+            if msg["id"].as_u64().is_some_and(|id| id < self.id) {
                 continue;
             }
             if msg["id"] != self.id || msg.get("error").is_some() || !msg["result"].is_object() {
@@ -244,6 +287,15 @@ fn confirm(place: u64, bridge: &mut Bridge, report: &mut Value) -> Result<()> {
     Ok(())
 }
 
+/// Luau expression that decodes `encoded` JSON passed as a literal.
+pub(crate) fn decode(encoded: &str) -> String {
+    let mut delimiter = String::from("=");
+    while encoded.contains(&format!("]{delimiter}]")) {
+        delimiter.push('=');
+    }
+    format!("game:GetService(\"HttpService\"):JSONDecode([{delimiter}[{encoded}]{delimiter}])")
+}
+
 impl Bridge {
     pub fn read_sources(
         &mut self,
@@ -252,7 +304,14 @@ impl Bridge {
         roots: &[String],
         sources: BTreeMap<&str, &str>,
     ) -> Result<Option<String>> {
-        let mut details = probe(place, self)?;
+        let mut details = match self.target.clone() {
+            // Initialize one bridge once, but always confirm the target again.
+            Some(mut known) => {
+                confirm(place, self, &mut known)?;
+                known
+            }
+            None => probe(place, self)?,
+        };
         // Studio reconnects to a newly launched MCP process on a ~3s interval.
         // Retry only initial discovery, never a lost or ambiguous target.
         let started = Instant::now();
@@ -268,6 +327,7 @@ impl Bridge {
         if details["identity"] != "supported" {
             return Ok(None);
         }
+        self.target = Some(details.clone());
         let schema = &details["inputs"]["execute_luau"];
         if !["code", "studio_id", "datamodel_type"].iter().all(|key| {
             schema
@@ -280,12 +340,9 @@ impl Bridge {
         let id = details["studio_id"].clone();
         // Encode roots as data. Never interpolate caller-provided Luau.
         let encoded = serde_json::to_string(&(roots, sources))?;
-        let mut delimiter = String::from("=");
-        while encoded.contains(&format!("]{delimiter}]")) {
-            delimiter.push('=');
-        }
         let code = format!(
-            "local place = {place}\nlocal payload = game:GetService(\"HttpService\"):JSONDecode([{delimiter}[{encoded}]{delimiter}])\n{}",
+            "local place = {place}\nlocal payload = {}\n{}",
+            decode(&encoded),
             include_str!("read_sources.luau")
         );
         let reply = self.request(

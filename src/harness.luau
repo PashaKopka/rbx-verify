@@ -21,9 +21,15 @@ return function(env, loadScenario)
 	function t:defer(fn)
 		table.insert(cleanup, fn)
 	end
-	function t:await(label, probe)
+	-- One stuck step fails within its own limit, not after the whole scenario.
+	function t:await(label, probe, limit)
+		local stop = env.clock() + (limit or 20)
 		while true do
 			guard(label)
+			if env.clock() >= stop then
+				result.status = "timeout"
+				error("timeout waiting for " .. label, 0)
+			end
 			local value = probe()
 			guard(label)
 			if value then return value end
@@ -102,6 +108,12 @@ return function(env, loadScenario)
 		for _, check in result.assertions do assert(check.passed, check.name) end
 		guard("completion")
 	end))
+	-- Show what the player saw when a step failed, before cleanup changes it.
+	if #result.errors > 0 and env.context == "client" and env.capture
+		and not env.cancelled() and env.clock() < env.deadline then
+		local ok, id = pcall(env.capture, "failure")
+		evidence("screenshot", "failure", "When the scenario failed", math.max(1, #result.assertions), ok, id)
+	end
 	for i = #cleanup, 1, -1 do record(pcall(cleanup[i])) end
 	for _, event in env.errors() do
 		if event.job == result.job and event.session == result.session

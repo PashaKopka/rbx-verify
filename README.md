@@ -54,7 +54,8 @@ the original outcome. A changed fingerprint makes `status` exit 4.
 
 ## Task 00 — Studio bridge feasibility
 
-**No-go for automated Play on the observed bridge.** The Linux/Vinegar probe
+**No-go for the bridge's own Start/Stop.** Live scenarios use a different
+mechanism, described under Live scenarios. The Linux/Vinegar probe
 found RobloxStudio 1.0.0 (MCP 2025-06-18) and one connected Spinner place
 (77422247968820) in Play. It left that session alone.
 
@@ -109,8 +110,7 @@ The last holder's metadata in `studio.lock` may be stale. Leave the lock files
 in place and use the same XDG runtime directory for all agents.
 
 The lease only coordinates CLI processes. Manual Play, a changed target or an
-unconfirmed Edit state ends inspection without intervention. Automated Play,
-source sync and conditional cleanup remain disabled pending the task 00 gate.
+unconfirmed Edit state ends inspection without intervention.
 
 ## Verify Studio sources
 
@@ -156,27 +156,63 @@ ownership. `status` rechecks disk inputs only.
   error, 3 blocked target or unsupported reader, 4 stale, 5 timeout,
   6 infrastructure failure and 130 cancellation.
 
-## Live scenario preparation
+## Live scenarios
 
-`rbx-verify test [scenario] --json` prepares a job locally. Add an ordered
-list to the project configuration alongside the Studio mappings above.
+`rbx-verify test [scenario] --json` starts a playtest in the Studio you
+already have open, runs the scenarios with real input, and ends that playtest.
 
 ```toml
 [live]
-scenarios = ["startup", "inventory"]
+scenarios = ["startup", "inventory", "duel"]
+isolated_startup = true          # required, see below
+timeout_secs = 90                # per server or client function, 1..600
+settle_secs = 8                  # pause between playtests, 0..60
+players = { duel = 2 }           # needs more than one client, reported as blocked
+ignore_errors = ["Known noise"]  # plain text, matching errors are counted
 ```
 
 Each name selects a trusted `verification/<name>.luau` file. Omit the
-argument to select all required scenarios. Preparation fingerprints the
-verification directory, config, mapped sources and declared inputs. It
-bundles each scenario with the harness in memory and retains hashes only.
-It does not compile or execute project code.
+argument to run all of them in order, each in a fresh playtest.
 
-**Live execution is disabled.** Valid jobs return blocked (3) and no
-evidence. The CLI never contacts Studio for this command. No config flag
-can bypass the ownership and pre-start isolation requirements. A future
-transport must hold the queue lease, verify Edit sources, guarantee owned
-cleanup, enforce a hard deadline and supply fresh fixtures for each run.
+1. Join the shared Studio queue (`--wait-secs`, default 120).
+2. Confirm one Studio in Edit with the configured place, and compare its
+   scripts with disk. Differences stop the run, except trailing whitespace.
+3. Start Play with a unique run ID and wait for the server and the player.
+4. Run the server function, then the client function.
+5. End that playtest and confirm Edit.
+
+### Ownership
+
+Play starts with `StudioTestService:ExecutePlayModeAsync`, which refuses to
+start beside another playtest. The run ID is stored in the Play server and
+read back with `GetTestArgs`. Every command, including the one that ends
+Play, first checks the ID inside that same server. Manual Play has no ID,
+so it is never driven or ended. The generic Start/Stop tool is never called.
+
+Studio sometimes drops its bridge connection for a few seconds, for example
+when another agent closes its own bridge. The run waits for the reconnect and
+repeats only commands that are safe to repeat. Play is never started twice.
+
+If the CLI dies, a timer inside the playtest ends it. A playtest started by
+a CLI killed before it could attach has no timer yet and must be stopped by
+hand. `EndTest` is asynchronous and Roblox does not document what happens if
+you stop a test and press Play in the same instant as it is called.
+
+`cleanup` per scenario is `ended`, `left_alone` (you took over),
+`not_required` (nothing started) or `unconfirmed` (Studio stopped answering).
+Anything but `ended` stops the remaining scenarios.
+
+### Isolated startup
+
+Automated Play runs in your real place, so the project must keep it away from
+saved data. When `StudioTestService:GetTestArgs()` returns a table with
+`tag == "rbx-verify/1"`, the server must use memory-only services and then set
+`RbxVerifyIsolated` on ServerScriptService to `args.id`. Set
+`isolated_startup = true` once it does. Without the setting nothing contacts
+Studio. Without the attribute the playtest is ended before any scenario runs.
+The CLI checks this promise, it cannot enforce it. Test it offline too.
+
+### Writing scenarios
 
 A scenario returns a table with a server and/or client function and optional
 setup. For example, a client-only scenario could use
@@ -193,26 +229,35 @@ return {
 }
 ```
 
-The harness runs once per required context. Register cleanup with
-`t:defer(fn)` before changing state. Cleanup runs in reverse order after
-success or a caught failure. Waits are cooperative. The host supplies
-the clock, deadline, cancellation, wait function, fixture and tagged
-errors. Only matching job, session, scenario and context errors count.
-A missing assertion fails the context. Checkpoint capture is optional
-and unavailability is recorded independently.
+- `t:await(label, probe, seconds)` polls until the probe is truthy. The
+  default limit is 20 seconds.
+- `t:expect(label, actual, expected)` compares and records. A function with
+  no assertion fails.
+- `t.fixture.click(guiObject)` and `t.fixture.key(Enum.KeyCode.E)` send real
+  input from the client. A hidden or off-screen control is an error.
+- `t:defer(fn)` registers cleanup, run in reverse order.
+- Console errors since this playtest started fail the scenario.
+- A failed client step adds a `failure` screenshot with `--screenshots`.
+- Never yield-free loop. It freezes Studio, and no timeout can stop it.
 
-Run `luau tests/harness.luau` and
-`cargo test run_generated_bundle -- --ignored` with Luau on PATH to
-exercise the harness and generated code without Studio.
+Exit codes follow the local checks, with one change for mixed results.
+A failure (1) or timeout (5) outranks a blocked scenario (3).
+
+Offline tests need Luau and Lune on PATH.
+
+```sh
+cargo test --locked -- --include-ignored
+luau tests/harness.luau
+lune run tests/session.luau
+```
 
 ## Task 05 — Checkpoint evidence in T3
 
 `rbx-verify test shop --screenshots --json` requests named frames.
 `--video` requests short silent clips and also enables screenshots at
-explicit checkpoints. Neither option enables Play. While the ownership
-and isolation gates are closed, the report records an unavailable
-`media_request`, preserves the flags in `rerun` and leaves `artifacts` empty.
-No Studio, desktop capture or encoder process runs.
+explicit checkpoints. Frames come from the client viewport of the playtest
+this command started. Without `isolated_startup` nothing runs, and the report
+records an unavailable `media_request`.
 
 In a client scenario, wrap an action in a named video and place checkpoints
 after the assertions they illustrate. Use unique names per kind and scenario.
@@ -231,7 +276,7 @@ end)
 The action runs even without a recorder. A frame references the latest
 assertion and a clip references all assertions inside the action, including
 a failing assertion. Media errors do not change the assertion verdict.
-The owned host must supply only requested callbacks. `capture(name)` and
+The live runner must supply only requested callbacks. `capture(name)` and
 `endVideo(token, discard)` return opaque media IDs. `beginVideo(name)` returns
 a recording token. The host must independently stop and discard on takeover
 or timeout, including when Luau never returns. Never trust scenario paths.
@@ -257,14 +302,8 @@ Lookup rejects links, unexpected paths, expired files and files over
 seven days or above 500 MiB total, oldest first. Cleanup is opportunistic.
 Reports remain intact. Never upload media or store it in Git.
 
-**Vinegar acceptance gate, still pending.** In an isolated, owned Spinner
-session, confirm the verified client viewport alone is captured, including
-when Studio is obscured or focus changes. Reject any backend that includes
-desktop content, Studio chrome or audio. Check before/after timing, takeover
-and cancellation, PNG embedding and local links in T3. Before enabling
-video, measure frame pacing and scenario overhead with capture off and on,
-bound encoding to 10 seconds, 12 fps, 720p and 20 MiB, and verify MP4
-playback and screenshot fallback. No live backend is enabled yet.
+Clips stop at 10 seconds. The bridge returns a few frames per second, so
+they show steps, not smooth motion.
 
 ## Task 06 — Visual regression checks
 
@@ -304,7 +343,8 @@ rbx-verify test shop --visual --viewport phone --from-job JOB_ID --json
 
 - **Simulation** checks supplied fixture geometry only. It never evaluates
   Roblox layout code, renders pixels or satisfies live coverage.
-- **Live request** remains blocked until the runner records control geometry.
+- **Live request** remains blocked. `test` can take checkpoint screenshots,
+  but nothing records the control geometry these rules need yet.
 - **Replay** verifies a completed live job from this project, place and
   fingerprint. It reports visual results independently of source assertions.
   Omit `--viewport` to check all declared rules for selected scenarios.

@@ -1,29 +1,80 @@
-//! Local preparation only. A CLI lease cannot establish Play ownership.
-use crate::{CONFIG, Config, Snapshot};
+//! Live scenarios in a Play session this process started and can prove it owns.
+//! The queue lease serializes CLI callers only. Ownership is the run ID stored
+//! by StudioTestService inside the Play server, checked there before any Stop.
+use crate::{
+    CONFIG, Config, Snapshot, capture,
+    probe::{self, Bridge},
+    report, sources,
+};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashSet, fs, path::Path};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+const START_SECS: u64 = 75;
+const CLEANUP_SECS: u64 = 30;
+const CLIP: Duration = Duration::from_secs(10);
+const TICK: Duration = Duration::from_millis(100);
+/// Studio redials a lost bridge about every 3 seconds, so one empty list proves nothing.
+const RECONNECT: Duration = Duration::from_secs(12);
+/// Commands answer in well under a second. Reading every script takes longer.
+const COMMAND_REPLY: Duration = Duration::from_secs(6);
+const SOURCES_REPLY: Duration = Duration::from_secs(12);
+
+fn unanswered(e: &(dyn std::error::Error + 'static)) -> bool {
+    e.to_string() == probe::NO_REPLY
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     scenarios: Vec<String>,
+    /// The project promises memory-only services when a run ID is present, and
+    /// attests it by setting RbxVerifyIsolated on ServerScriptService.
+    #[serde(default)]
+    isolated_startup: bool,
+    timeout_secs: Option<u64>,
+    /// Pause between Play sessions. Studio on Vinegar can crash on fast restarts.
+    settle_secs: Option<u64>,
+    /// Clients a scenario needs, when more than one.
+    #[serde(default)]
+    players: BTreeMap<String, u32>,
+    /// Plain text of known console errors that are unrelated to the project.
+    #[serde(default)]
+    ignore_errors: Vec<String>,
+}
+
+struct Scenario {
+    name: String,
+    source: String,
 }
 
 pub fn prepare(
     report: &mut Value,
     selected: Option<String>,
     options: &crate::visual::Options,
+    wait: u64,
+    error_code: &mut u8,
 ) -> Result<u8> {
     let raw = fs::read_to_string(CONFIG).context("read rbx-verify.toml")?;
     let config: Config = toml::from_str(&raw)?;
-    let (place, mut inputs) = config
+    let mut plan = config
         .studio
         .context("missing [studio]")?
-        .inputs(config.inputs)?;
-    let names = config.live.context("missing [live]")?.scenarios;
+        .plan(config.inputs)?;
+    let settings = config.live.context("missing [live]")?;
+    let names = settings.scenarios.clone();
     ensure!(!names.is_empty(), "empty live scenario list");
+    ensure!(
+        settings.timeout_secs.is_none_or(|n| (1..=600).contains(&n))
+            && settings.settle_secs.is_none_or(|n| n <= 60),
+        "expected live timeout_secs 1..600 and settle_secs 0..60"
+    );
     let mut seen = HashSet::new();
     for name in &names {
         ensure!(
@@ -35,6 +86,9 @@ pub fn prepare(
         );
         ensure!(seen.insert(name), "duplicate scenario {name}");
     }
+    for name in settings.players.keys() {
+        ensure!(names.contains(name), "players for unknown scenario {name}");
+    }
     let names = match selected {
         Some(name) => {
             ensure!(names.contains(&name), "unknown scenario {name}");
@@ -43,16 +97,17 @@ pub fn prepare(
         None => names,
     };
     let dir = Path::new("verification");
-    if !inputs.iter().any(|p| dir.starts_with(p)) {
-        inputs.push(dir.into());
+    if !plan.inputs.iter().any(|p| dir.starts_with(p)) {
+        plan.inputs.push(dir.into());
     }
     let mut snapshot = Snapshot::start()?;
-    let hash = snapshot.hash(&inputs)?;
-    report["inputs"] = json!(inputs);
+    let hash = snapshot.hash(&plan.inputs)?;
+    report["inputs"] = json!(plan.inputs);
     report["fingerprint"] = json!(hash);
-    report["expected_place"] = json!(place);
+    report["expected_place"] = json!(plan.place);
+    report["pid"] = json!(std::process::id());
     report["acquired"] = json!(false);
-    report["blockers"] = json!(["unproven_play_ownership", "unverified_startup_isolation"]);
+    let mut scenarios = vec![];
     for name in &names {
         let file = dir.join(format!("{name}.luau"));
         ensure!(file.is_file(), "missing scenario {}", file.display());
@@ -65,40 +120,717 @@ pub fn prepare(
         if options.visual {
             continue;
         }
-        let chunk = bundle(&source);
+        let reason = if !settings.isolated_startup {
+            "live_execution_disabled"
+        } else if settings.players.get(name).is_some_and(|n| *n > 1) {
+            "multiple_clients_unsupported"
+        } else {
+            "not_run"
+        };
         report["checks"].as_array_mut().unwrap().push(json!({
             "name":name, "file":file, "status":"blocked", "required":true,
-            "skip_reason":"live_execution_disabled", "checkpoints":[],
-            "bundle_hash":blake3::hash(chunk.as_bytes()).to_hex().as_str()
+            "skip_reason":reason, "checkpoints":[],
+            "bundle_hash":blake3::hash(bundle(&source).as_bytes()).to_hex().as_str()
         }));
+        scenarios.push(Scenario {
+            name: name.clone(),
+            source,
+        });
     }
-    let code = if options.visual {
-        crate::visual::evaluate(
+    if options.visual {
+        report["blockers"] = json!(["visual_observations_unavailable"]);
+        let code = crate::visual::evaluate(
             report,
             options,
             config.visual.context("missing [visual]")?,
             &names,
-        )?
-    } else {
-        3
-    };
+        )?;
+        if fs::read(CONFIG)? != raw.as_bytes() || snapshot.changed()? {
+            report["stale"] = json!(true);
+            return Ok(4);
+        }
+        if options.live() {
+            report["error"] = json!("Live visual observations are not implemented yet.");
+            return Ok(3);
+        }
+        return Ok(code);
+    }
+    plan.collect()?;
     if fs::read(CONFIG)? != raw.as_bytes() || snapshot.changed()? {
         report["stale"] = json!(true);
         return Ok(4);
     }
-    if options.visual && !options.live() {
-        return Ok(code);
+    if !settings.isolated_startup {
+        report["blockers"] = json!(["unverified_startup_isolation"]);
+        report["error"] =
+            json!("Live execution disabled. The project does not declare [live] isolated_startup.");
+        return Ok(3);
     }
-    report["error"] =
-        json!("Live execution disabled. Play ownership and isolation before startup are unproven.");
-    Ok(3)
+    let runnable = |c: &Value| c["skip_reason"] == "not_run";
+    if !report["checks"].as_array().unwrap().iter().any(runnable) {
+        report["blockers"] = json!(["multiple_clients_unsupported"]);
+        report["error"] = json!("The Studio bridge drives one client. Nothing was started.");
+        return Ok(3);
+    }
+    which::which("roblox-studio-mcp").context("missing roblox-studio-mcp")?;
+    *error_code = 6;
+    let limit = settings.timeout_secs.unwrap_or(90);
+    let settle = settings.settle_secs.unwrap_or(8);
+    let budget = scenarios.len() as u64 * (limit * 2 + START_SECS + CLEANUP_SECS + settle + 60);
+    let place = plan.place;
+    let outcome = probe::inspect(
+        place,
+        wait,
+        budget,
+        report,
+        |lease, deadline, cancel, report| {
+            let mut runner = Runner {
+                bridge: Bridge::open(lease, deadline, cancel)?,
+                plan: &plan,
+                settings: &settings,
+                studio: String::new(),
+                phase: Phase::Idle,
+                limit,
+                media: vec![],
+                dir: report::private_dir(false)?,
+            };
+            let mut worst = 0;
+            let mut started = false;
+            for (index, scenario) in scenarios.iter().enumerate() {
+                if !runnable(&report["checks"][index]) {
+                    continue;
+                }
+                if started {
+                    runner.bridge.limit(settle + 1);
+                    runner.bridge.pause(Duration::from_secs(settle))?;
+                }
+                if snapshot.changed()? {
+                    return Ok(4);
+                }
+                started = true;
+                eprintln!("running {}", scenario.name);
+                let clock = Instant::now();
+                let (code, stop) = runner.scenario(report, index, scenario);
+                let check = &mut report["checks"][index];
+                check["status"] = json!(crate::status(code));
+                check["duration_ms"] = json!(clock.elapsed().as_millis());
+                if check["skip_reason"] == "not_run" {
+                    check.as_object_mut().unwrap().remove("skip_reason");
+                }
+                worst = rank(worst, code);
+                // An unknown or lost session must never lead to another start.
+                if stop {
+                    break;
+                }
+            }
+            Ok(worst)
+        },
+    );
+    if snapshot.changed()? || Snapshot::default().hash(&plan.inputs).ok().as_ref() != Some(&hash) {
+        report["stale"] = json!(true);
+        if !matches!(outcome, Ok(130)) {
+            return Ok(4);
+        }
+    }
+    report["stale"] = json!(false);
+    let mut code = outcome.map_err(|e| anyhow::anyhow!("{e}"))?;
+    // A required scenario without a result never passes, whatever stopped it.
+    if report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["skip_reason"].is_string())
+    {
+        code = rank(code, 3);
+    }
+    Ok(code)
 }
 
-// The future owned transport supplies context and capabilities at invocation.
-// Keep source in memory and preserve scenario line numbers.
+// A real failure outranks missing coverage.
+fn rank(a: u8, b: u8) -> u8 {
+    let order = |code| match code {
+        0 => 0,
+        3 => 1,
+        1 => 2,
+        5 => 3,
+        6 => 4,
+        4 => 5,
+        _ => 6,
+    };
+    if order(b) > order(a) { b } else { a }
+}
+
+enum Media {
+    Frame(Vec<u8>),
+    Clip(tempfile::TempDir, Vec<Duration>, Duration),
+}
+
+/// Why a scenario ended without a verdict.
+enum Stop {
+    /// The session is gone or was never ours. Touch nothing.
+    Lost(&'static str),
+    Blocked(&'static str),
+    Timeout(&'static str),
+    Failed(String),
+}
+impl<E: Into<Box<dyn std::error::Error>>> From<E> for Stop {
+    fn from(e: E) -> Self {
+        Stop::Failed(e.into().to_string())
+    }
+}
+
+#[derive(PartialEq)]
+enum Phase {
+    Idle,
+    /// Start was requested, but Play has not appeared yet.
+    Starting,
+    Playing,
+}
+
+struct Runner<'a> {
+    bridge: Bridge,
+    plan: &'a sources::Plan,
+    settings: &'a Settings,
+    studio: String,
+    phase: Phase,
+    limit: u64,
+    media: Vec<Media>,
+    dir: std::path::PathBuf,
+}
+
+impl Runner<'_> {
+    /// Returns the exit code and whether later scenarios must not start.
+    fn scenario(&mut self, report: &mut Value, index: usize, scenario: &Scenario) -> (u8, bool) {
+        self.media.clear();
+        self.phase = Phase::Idle;
+        self.bridge.limit(40);
+        self.bridge.patience = Some(SOURCES_REPLY);
+        let mut verified = self.plan.verify(&mut self.bridge, report);
+        if verified.as_ref().is_err_and(|e| unanswered(e.as_ref())) {
+            verified = self.plan.verify(&mut self.bridge, report);
+        }
+        self.bridge.patience = Some(COMMAND_REPLY);
+        match verified {
+            Ok(0) => {}
+            // Trailing whitespace cannot change behavior. It stays listed in issues.
+            Ok(1) if harmless(&report["issues"]) => {}
+            Ok(code) => {
+                let reason = if code == 1 {
+                    "Studio sources differ from disk. See issues.".into()
+                } else {
+                    format!("Studio is not ready: {}", report["target"])
+                };
+                report["checks"][index]["error"] = json!(reason);
+                return (code, true);
+            }
+            Err(e) => {
+                report["checks"][index]["error"] = json!(e.to_string());
+                return (self.interrupted().unwrap_or(6), true);
+            }
+        }
+        self.studio = report["studio_id"].as_str().unwrap_or_default().into();
+        let id = format!("{}-{index}", report["job_id"].as_str().unwrap());
+        report["checks"][index]["session"] = json!(id);
+        report["evidence"] = json!("studio_play");
+        let result = self.play(report, index, scenario, &id);
+        let interrupted = self.interrupted();
+        let (mut code, lost) = match result {
+            Ok(code) => (code, false),
+            Err(stop) => {
+                let (code, text, lost) = match stop {
+                    Stop::Lost(text) => (3, text.to_owned(), true),
+                    Stop::Blocked(text) => (3, text.to_owned(), false),
+                    Stop::Timeout(text) => (5, text.to_owned(), false),
+                    Stop::Failed(text) => (6, text, false),
+                };
+                report["checks"][index]["error"] = json!(text);
+                (interrupted.unwrap_or(code), lost)
+            }
+        };
+        let cleanup = self.finish(&id);
+        report["checks"][index]["cleanup"] = json!(cleanup);
+        if cleanup == "unconfirmed" {
+            code = rank(code, 6);
+        }
+        // Encode after the session ended, so evidence never slows the game.
+        if let Err(e) = self.keep(report, index, &scenario.name) {
+            eprintln!("media: {e:#}");
+        }
+        (code, lost || cleanup != "ended" || matches!(code, 6 | 130))
+    }
+
+    fn interrupted(&self) -> Option<u8> {
+        self.bridge.cancelled().then_some(130)
+    }
+
+    fn command(&mut self, model: &str, body: Value, prefix: &str) -> probe::Result<Value> {
+        let code = format!(
+            "{prefix}local cmd = {}\n{}",
+            probe::decode(&body.to_string()),
+            include_str!("session.luau")
+        );
+        let reply = self.bridge.request(
+            "tools/call",
+            json!({"name":"execute_luau","arguments":{
+                "studio_id":self.studio,"datamodel_type":model,"code":code,"timeout":20}}),
+        )?;
+        let text = reply["content"][0]["text"].as_str().unwrap_or_default();
+        if reply.get("isError").is_some_and(|v| v != false) {
+            let text: String = text.chars().take(400).collect();
+            return Err(format!("{model} command failed: {text}").into());
+        }
+        let value: Value = serde_json::from_str(text).map_err(|_| {
+            format!(
+                "unexpected {model} reply: {}",
+                text.chars().take(200).collect::<String>()
+            )
+        })?;
+        if value["ok"] != true {
+            return Err("invalid session reply".into());
+        }
+        Ok(value)
+    }
+
+    /// Edit, Play or gone, plus whether both Play DataModels are up.
+    fn mode(&mut self) -> probe::Result<(String, bool)> {
+        let list: Value = serde_json::from_str(&self.bridge.inspect(None)?)?;
+        let studios = list["studios"].as_array().ok_or("invalid Studio list")?;
+        let Some(studio) = studios.iter().find(|s| s["id"] == self.studio.as_str()) else {
+            return Ok(("gone".into(), false));
+        };
+        if studio["placeId"] != self.plan.place {
+            return Ok(("gone".into(), false));
+        }
+        if studio["mode"] == "Play" && self.phase == Phase::Starting {
+            self.phase = Phase::Playing;
+        }
+        let models = studio["state"]
+            .as_str()
+            .unwrap_or_default()
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("- Available DataModels:"))
+            .unwrap_or_default()
+            .to_owned();
+        Ok((
+            studio["mode"].as_str().unwrap_or_default().into(),
+            models.contains("Client") && models.contains("Server"),
+        ))
+    }
+
+    /// The mode, once any brief bridge dropout is over.
+    fn settled(&mut self) -> probe::Result<(String, bool)> {
+        let start = Instant::now();
+        loop {
+            match self.mode() {
+                Ok(seen) if seen.0 != "gone" || start.elapsed() > RECONNECT => return Ok(seen),
+                Err(e) if !unanswered(e.as_ref()) || start.elapsed() > RECONNECT => return Err(e),
+                _ => {}
+            }
+            self.bridge.pause(TICK * 3)?;
+        }
+    }
+
+    fn play(
+        &mut self,
+        report: &mut Value,
+        index: usize,
+        scenario: &Scenario,
+        id: &str,
+    ) -> std::result::Result<u8, Stop> {
+        self.bridge.limit(START_SECS);
+        let start = Instant::now();
+        self.phase = Phase::Starting;
+        let start_play = json!({"op":"start","id":id,"place":self.plan.place});
+        let reply = match self.command("Edit", start_play, "") {
+            // Never start twice. Attaching below finds out whether this ID is running.
+            Err(e) if unanswered(e.as_ref()) => Value::Null,
+            reply => reply?,
+        };
+        if reply["busy"] == true {
+            self.phase = Phase::Idle;
+            return Err(Stop::Lost(
+                "Another playtest is active. Nothing was started.",
+            ));
+        }
+        if let Some(e) = reply["error"].as_str() {
+            // The engine rejects a second test, so whatever runs is not ours.
+            self.phase = Phase::Idle;
+            report["checks"][index]["start_error"] = json!(e);
+            return Err(Stop::Lost("Studio refused to start a playtest."));
+        }
+        let limit = self.limit * 2 + START_SECS + CLEANUP_SECS;
+        let attach = json!({"op":"attach","id":id,"limit":limit});
+        let mut foreign = None;
+        let mut attached = None;
+        loop {
+            let (mode, ready) = self.settled()?;
+            match mode.as_str() {
+                "gone" => return Err(Stop::Lost("Studio closed or crashed while starting Play.")),
+                "Edit" if start.elapsed() > Duration::from_secs(30) => {
+                    return Err(Stop::Lost("Play did not start."));
+                }
+                _ => {}
+            }
+            // Both DataModels can be listed before they accept commands.
+            if ready && let Ok(state) = self.command("Server", attach.clone(), "") {
+                if state["foreign"] == true {
+                    let since = *foreign.get_or_insert_with(Instant::now);
+                    if since.elapsed() > Duration::from_secs(5) {
+                        return Err(Stop::Lost(
+                            "The running playtest is not this job's. It was left alone.",
+                        ));
+                    }
+                } else if state["players"].as_u64() > Some(0) {
+                    if state["isolated"] == true {
+                        break;
+                    }
+                    let since = *attached.get_or_insert_with(Instant::now);
+                    if since.elapsed() > Duration::from_secs(15) {
+                        return Err(Stop::Blocked(
+                            "The game did not attest isolated startup. No scenario ran.",
+                        ));
+                    }
+                }
+            }
+            if start.elapsed() > Duration::from_secs(START_SECS - 5) {
+                return Err(Stop::Timeout("Play was not ready in time."));
+            }
+            self.bridge.pause(TICK * 3)?;
+        }
+        report["checks"][index]["ready_ms"] = json!(start.elapsed().as_millis());
+        report["checks"][index]["contexts"] = json!([]);
+        let mut worst = 0;
+        let mut ran = false;
+        for context in ["server", "client"] {
+            let Some(result) = self.context(report, scenario, id, context)? else {
+                continue;
+            };
+            ran = true;
+            let code = match result["status"].as_str() {
+                Some("passed") => 0,
+                Some("timeout") => 5,
+                Some("cancelled") => 130,
+                _ => 1,
+            };
+            worst = rank(worst, code);
+            let check = &mut report["checks"][index];
+            let checkpoints = result["checkpoints"].as_array().cloned();
+            check["checkpoints"]
+                .as_array_mut()
+                .unwrap()
+                .extend(checkpoints.unwrap_or_default());
+            if let Some(e) = result["errors"].as_array().filter(|e| !e.is_empty()) {
+                let text: Vec<_> = e.iter().filter_map(Value::as_str).collect();
+                let old = check["error"].as_str().map(|s| format!("{s}\n"));
+                check["error"] = json!(format!(
+                    "{}{context}: {}",
+                    old.unwrap_or_default(),
+                    text.join("\n")
+                ));
+            }
+            check["contexts"].as_array_mut().unwrap().push(json!({
+                "context":context, "status":result["status"], "assertions":result["assertions"],
+                "errors":result["errors"], "ignored_errors":result["ignored_errors"]}));
+        }
+        if !ran {
+            return Err(Stop::Failed(
+                "the scenario has neither a server nor a client function".into(),
+            ));
+        }
+        Ok(worst)
+    }
+
+    fn context(
+        &mut self,
+        report: &Value,
+        scenario: &Scenario,
+        id: &str,
+        context: &str,
+    ) -> std::result::Result<Option<Value>, Stop> {
+        let model = if context == "server" {
+            "Server"
+        } else {
+            "Client"
+        };
+        let wants = |kind: &str| report["media_request"][kind] == true;
+        self.bridge.limit(self.limit + 20);
+        let begun = Instant::now();
+        let run = json!({"op":"run","id":id,"job":report["job_id"],"scenario":scenario.name,
+            "context":context,"timeout":self.limit,"ignore":self.settings.ignore_errors,
+            "screenshots":wants("screenshots"),"video":wants("video")});
+        let reply = loop {
+            // The server marker reaches the client a moment after attaching.
+            match self.command(model, run.clone(), &bundle(&scenario.source)) {
+                Ok(reply) if reply["foreign"] != true => break reply,
+                Ok(_) if begun.elapsed() > Duration::from_secs(10) => {
+                    return Err(Stop::Lost("Lost the owned playtest. Nothing was stopped."));
+                }
+                // Asking again never runs the scenario twice.
+                Err(e) if !unanswered(e.as_ref()) || begun.elapsed() > RECONNECT * 2 => {
+                    return Err(e.into());
+                }
+                _ => {}
+            }
+            self.bridge.pause(TICK * 3)?;
+        };
+        if reply["absent"] == true {
+            return Ok(None);
+        }
+        let mut answer = Value::Null;
+        let mut done = 0;
+        let mut misses = 0;
+        let mut recording: Option<(Instant, tempfile::TempDir, Vec<Duration>)> = None;
+        loop {
+            let mut poll = json!({"op":"poll","id":id,"context":context});
+            if !answer.is_null() {
+                poll["reply"] = answer.clone();
+            }
+            let state = match self.command(model, poll, "") {
+                Ok(state) => state,
+                Err(e) => {
+                    // Polling is safe to repeat. The answer is kept until it arrives.
+                    let mode = self.settled().map(|(mode, _)| mode).unwrap_or_default();
+                    misses += 1;
+                    match mode.as_str() {
+                        "Play" if misses < 4 => {
+                            self.bridge.pause(TICK * 3)?;
+                            continue;
+                        }
+                        "Edit" => {
+                            return Err(Stop::Lost(
+                                "The playtest ended before the scenario finished.",
+                            ));
+                        }
+                        "gone" => {
+                            return Err(Stop::Lost("Studio closed or stopped answering."));
+                        }
+                        _ => return Err(e.into()),
+                    }
+                }
+            };
+            misses = 0;
+            answer = Value::Null;
+            if state["foreign"] == true || state["lost"] == true {
+                return Err(Stop::Lost("Lost the owned playtest. Nothing was stopped."));
+            }
+            if state["result"].is_object() {
+                return Ok(Some(state["result"].clone()));
+            }
+            let request = &state["request"];
+            let number = request["n"].as_u64().unwrap_or(0);
+            if number > done {
+                done = number;
+                answer = match self.serve(request, &mut recording) {
+                    Ok(value) => json!({"n":number,"value":value}),
+                    Err(e) if self.bridge.cancelled() => return Err(e.into()),
+                    Err(e) => json!({"n":number,"error":e.to_string()}),
+                };
+                continue;
+            }
+            if let Some((since, dir, times)) = &mut recording
+                && since.elapsed() < CLIP
+            {
+                let time = since.elapsed();
+                // A dropped frame only shortens the evidence.
+                if let Ok(data) = capture::frame(&mut self.bridge, &self.studio, "RbxVerifyClip") {
+                    fs::write(dir.path().join(format!("{}.img", times.len())), data)?;
+                    times.push(time);
+                }
+                continue;
+            }
+            if begun.elapsed() > Duration::from_secs(self.limit + 10) {
+                return Err(Stop::Timeout("The scenario stopped responding."));
+            }
+            self.bridge.pause(TICK)?;
+        }
+    }
+
+    fn serve(
+        &mut self,
+        request: &Value,
+        recording: &mut Option<(Instant, tempfile::TempDir, Vec<Duration>)>,
+    ) -> probe::Result<Value> {
+        match request["op"].as_str().unwrap_or_default() {
+            "click" => self.input(
+                "user_mouse_input",
+                json!([{"action":"moveTo","x":request["x"],"y":request["y"]},
+                    {"action":"wait","wait_time_ms":60},
+                    {"action":"mouseButtonClick","mouse_button":"left"}]),
+            ),
+            "key" => self.input(
+                "user_keyboard_input",
+                json!([{"action":"keyPress","key_code":request["key"]}]),
+            ),
+            "capture" => {
+                let data = capture::frame(&mut self.bridge, &self.studio, "RbxVerifyShot")?;
+                self.media.push(Media::Frame(data));
+                Ok(json!((self.media.len() - 1).to_string()))
+            }
+            "begin_video" => {
+                *recording = Some((Instant::now(), tempfile::tempdir_in(&self.dir)?, vec![]));
+                Ok(json!("recording"))
+            }
+            "end_video" => {
+                let (since, dir, times) = recording.take().ok_or("no recording")?;
+                if request["discard"] == true || times.len() < 2 {
+                    return Err("too few frames".into());
+                }
+                self.media
+                    .push(Media::Clip(dir, times, since.elapsed().min(CLIP)));
+                Ok(json!((self.media.len() - 1).to_string()))
+            }
+            other => Err(format!("unknown host request {other}").into()),
+        }
+    }
+
+    fn input(&mut self, tool: &str, actions: Value) -> probe::Result<Value> {
+        let reply = self.bridge.request(
+            "tools/call",
+            json!({"name":tool,"arguments":{
+                "studio_id":self.studio,"datamodel_type":"Client","actions":actions}}),
+        )?;
+        if reply.get("isError").is_some_and(|v| v != false) {
+            return Err(reply["content"][0]["text"]
+                .as_str()
+                .unwrap_or("input failed")
+                .chars()
+                .take(240)
+                .collect::<String>()
+                .into());
+        }
+        Ok(json!(true))
+    }
+
+    /// End only a session whose server still holds this run ID, then confirm Edit.
+    fn finish(&mut self, id: &str) -> &'static str {
+        if self.phase == Phase::Idle {
+            return "not_required";
+        }
+        self.bridge.begin_cleanup(CLEANUP_SECS);
+        let start = Instant::now();
+        let mut sent = false;
+        let mut gone = None;
+        while start.elapsed() < Duration::from_secs(CLEANUP_SECS - 1) {
+            match self.mode() {
+                // A start cancelled early can still open Play a moment later.
+                Ok((mode, _))
+                    if mode == "Edit"
+                        && (self.phase == Phase::Playing
+                            || start.elapsed() > Duration::from_secs(CLEANUP_SECS - 5)) =>
+                {
+                    return "ended";
+                }
+                Ok((mode, _)) if mode == "gone" => {
+                    // Keep asking for a while, giving up would strand the playtest.
+                    if gone.get_or_insert_with(Instant::now).elapsed() > RECONNECT {
+                        return "unconfirmed";
+                    }
+                }
+                Ok((_, true)) if !sent => {
+                    // The call may not answer because it ends its own server.
+                    match self.command("Server", json!({"op":"finish","id":id}), "") {
+                        Ok(reply) if reply["foreign"] == true => return "left_alone",
+                        Ok(_) => sent = true,
+                        Err(_) => {}
+                    }
+                }
+                Ok(_) => gone = None,
+                Err(e) if unanswered(e.as_ref()) => {}
+                Err(_) => return "unconfirmed",
+            }
+            if self.bridge.pause(TICK * 3).is_err() {
+                break;
+            }
+        }
+        "unconfirmed"
+    }
+
+    fn keep(&mut self, report: &mut Value, index: usize, scenario: &str) -> Result<()> {
+        if !report["media_request"].is_object() {
+            return Ok(());
+        }
+        let job = report["job_id"].as_str().unwrap().to_owned();
+        let points = report["checks"][index]["checkpoints"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for point in points {
+            let video = point["kind"] == "video";
+            if video && report["media_request"]["video"] != true {
+                continue;
+            }
+            let number = report["artifacts"].as_array().unwrap().len();
+            let ext = if video { "mp4" } else { "png" };
+            let path = self.dir.join(format!("{job}.{number}.{ext}"));
+            let saved = point["mediaId"]
+                .as_str()
+                .and_then(|id| id.parse::<usize>().ok())
+                .and_then(|i| self.media.get(i))
+                .context("capture_unavailable")
+                .and_then(|m| store(m, &path));
+            let mut artifact = json!({"kind":point["kind"],"scenario":scenario,
+                "checkpoint":point["name"],"caption":point["caption"],
+                "assertions":evidence(&point["assertions"])});
+            match saved {
+                Ok(()) => {
+                    artifact["status"] = json!("available");
+                    artifact["path"] = json!(path);
+                    report["media_request"]["status"] = json!("captured");
+                    report["media_request"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("reason");
+                }
+                Err(e) => {
+                    artifact["status"] = json!("unavailable");
+                    artifact["reason"] = json!(format!("{e:#}"));
+                }
+            }
+            report["artifacts"].as_array_mut().unwrap().push(artifact);
+        }
+        Ok(())
+    }
+}
+
+fn harmless(issues: &Value) -> bool {
+    issues.as_array().is_some_and(|list| {
+        list.iter()
+            .all(|i| i["kind"] == "changed" && i["trailing_whitespace_only"] == true)
+    })
+}
+
+// Luau drops nil fields, so restore them for the evidence contract.
+fn evidence(assertions: &Value) -> Vec<Value> {
+    assertions
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|a| {
+            json!({"name":a["name"],"expected":a["expected"],
+            "actual":a["actual"],"passed":a["passed"]})
+        })
+        .collect()
+}
+
+fn store(media: &Media, dest: &Path) -> Result<()> {
+    match media {
+        Media::Frame(data) => {
+            let tmp = tempfile::tempdir_in(dest.parent().unwrap())?;
+            fs::write(tmp.path().join("0.img"), data)?;
+            capture::encode(tmp.path(), &["-i", "0.img", "-frames:v", "1", "0.png"])?;
+            capture::save(&fs::read(tmp.path().join("0.png"))?, dest)
+        }
+        Media::Clip(dir, times, length) => {
+            capture::clip(dir.path(), times, *length, "clip.mp4")?;
+            capture::save(&fs::read(dir.path().join("clip.mp4"))?, dest)
+        }
+    }
+}
+
+// Line 1 of the chunk is line 1 of the scenario, so assertion lines stay exact.
 fn bundle(source: &str) -> String {
     format!(
-        "local function scenario() {source}\nend\nlocal function harness()\n{}\nend\nreturn function(env) return harness()(env, scenario) end\n",
+        "local function scenario() {source}\nend\nlocal function harness()\n{}\nend\nlocal function bundle() return scenario, harness() end\n",
         include_str!("harness.luau")
     )
 }
@@ -119,6 +851,9 @@ mod tests {
         t:checkpoint("ready")
     end,
 }"#,
+        );
+        let chunk = format!(
+            "{chunk}return function(env) local load, harness = bundle() return harness(env, load) end"
         );
         fs::write(dir.path().join("scenario.luau"), chunk).unwrap();
         fs::write(

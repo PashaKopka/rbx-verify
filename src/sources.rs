@@ -140,20 +140,75 @@ fn compare(disk: &Manifest, edit: Edit) -> Result<Vec<Value>> {
     Ok(issues)
 }
 
+/// Disk sources collected once, compared with Edit as often as needed.
+pub struct Plan {
+    pub place: u64,
+    pub inputs: Vec<PathBuf>,
+    roots: Vec<String>,
+    mappings: BTreeMap<String, PathBuf>,
+    disk: Manifest,
+}
+
+impl Plan {
+    pub fn collect(&mut self) -> Result<()> {
+        for (root, dir) in &self.mappings {
+            collect(dir, root, &mut self.disk)?;
+            ensure!(
+                !self.disk.contains_key(root),
+                "init script cannot replace mapped root {root}"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn verify(&self, bridge: &mut probe::Bridge, report: &mut Value) -> probe::Result<u8> {
+        let sources = self
+            .disk
+            .iter()
+            .map(|(key, s)| (key.as_str(), s.source.as_str()))
+            .collect();
+        let Some(text) = bridge.read_sources(self.place, report, &self.roots, sources)? else {
+            return Ok(3);
+        };
+        let edit: Edit = serde_json::from_str(&text).map_err(|e| {
+            format!(
+                "invalid Edit snapshot ({} bytes, {:?} at {}:{})",
+                text.len(),
+                e.classify(),
+                e.line(),
+                e.column()
+            )
+        })?;
+        if edit.place != self.place {
+            report["target"] = json!("wrong Edit place");
+            return Ok(3);
+        }
+        if edit.roots != self.roots {
+            return Err("incomplete Edit roots".into());
+        }
+        let issues = compare(&self.disk, edit)?;
+        let failed = !issues.is_empty();
+        report["issues"] = json!(issues);
+        Ok(u8::from(failed))
+    }
+}
+
 pub fn run(report: &mut Value, wait: u64, timeout: u64, error_code: &mut u8) -> Result<u8> {
     let raw = fs::read_to_string(CONFIG)?;
     let config: Config = toml::from_str(&raw)?;
-    let settings = config.studio.context("missing [studio] configuration")?;
-    let (place, inputs) = settings.inputs(config.inputs)?;
-    let roots: Vec<_> = settings.mappings.keys().cloned().collect();
+    let mut plan = config
+        .studio
+        .context("missing [studio] configuration")?
+        .plan(config.inputs)?;
 
     let mut snapshot = Snapshot::start()?;
-    let hash = snapshot.hash(&inputs)?;
-    report["inputs"] = json!(inputs);
+    let hash = snapshot.hash(&plan.inputs)?;
+    report["inputs"] = json!(plan.inputs);
     report["fingerprint"] = json!(hash);
-    report["expected_place"] = json!(place);
+    report["expected_place"] = json!(plan.place);
     report["pid"] = json!(std::process::id());
     report["acquired"] = json!(false);
+    let inputs = plan.inputs.clone();
     let mut stale = || -> Result<bool> {
         Ok(Snapshot::default().hash(&inputs).ok().as_ref() != Some(&hash) || snapshot.changed()?)
     };
@@ -161,20 +216,13 @@ pub fn run(report: &mut Value, wait: u64, timeout: u64, error_code: &mut u8) -> 
         report["stale"] = json!(true);
         return Ok(4);
     }
-    let mut disk = Manifest::new();
-    for (root, dir) in &settings.mappings {
-        collect(dir, root, &mut disk)?;
-        ensure!(
-            !disk.contains_key(root),
-            "init script cannot replace mapped root {root}"
-        );
-    }
-    report["script_count"] = json!(disk.len());
-    report["mappings"] = json!(settings.mappings);
+    plan.collect()?;
+    report["script_count"] = json!(plan.disk.len());
+    report["mappings"] = json!(plan.mappings);
     which::which("roblox-studio-mcp").context("missing roblox-studio-mcp")?;
     *error_code = 6;
     let result = probe::inspect(
-        place,
+        plan.place,
         wait,
         timeout,
         report,
@@ -183,33 +231,7 @@ pub fn run(report: &mut Value, wait: u64, timeout: u64, error_code: &mut u8) -> 
                 return Ok(4);
             }
             let mut bridge = probe::Bridge::open(lease, deadline, cancel)?;
-            let sources = disk
-                .iter()
-                .map(|(key, s)| (key.as_str(), s.source.as_str()))
-                .collect();
-            let Some(text) = bridge.read_sources(place, report, &roots, sources)? else {
-                return Ok(3);
-            };
-            let edit: Edit = serde_json::from_str(&text).map_err(|e| {
-                format!(
-                    "invalid Edit snapshot ({} bytes, {:?} at {}:{})",
-                    text.len(),
-                    e.classify(),
-                    e.line(),
-                    e.column()
-                )
-            })?;
-            if edit.place != place {
-                report["target"] = json!("wrong Edit place");
-                return Ok(3);
-            }
-            if edit.roots != roots {
-                return Err("incomplete Edit roots".into());
-            }
-            let issues = compare(&disk, edit)?;
-            let failed = !issues.is_empty();
-            report["issues"] = json!(issues);
-            Ok(u8::from(failed))
+            plan.verify(&mut bridge, report)
         },
     );
     let changed = matches!(result, Ok(4)) || stale()?;
@@ -221,7 +243,7 @@ pub fn run(report: &mut Value, wait: u64, timeout: u64, error_code: &mut u8) -> 
 }
 
 impl Settings {
-    pub fn inputs(&self, inputs: Vec<PathBuf>) -> Result<(u64, Vec<PathBuf>)> {
+    pub fn plan(self, inputs: Vec<PathBuf>) -> Result<Plan> {
         let place = self.place_id;
         ensure!(
             place > 0 && place < (1 << 53),
@@ -253,6 +275,12 @@ impl Settings {
                 inputs.push(dir.clone())
             }
         }
-        Ok((place, inputs))
+        Ok(Plan {
+            place,
+            inputs,
+            roots,
+            mappings: self.mappings,
+            disk: Manifest::new(),
+        })
     }
 }

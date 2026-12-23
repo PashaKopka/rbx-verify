@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Fake Studio with one Play slot. Records every call for the ownership checks."""
+import base64, json, os, re, struct, sys, time, zlib
+
+CASE = os.environ["CASE"]
+state = {"mode": "Edit", "id": None, "polls": 0, "starts": 0, "context": "", "asked": False, "dropped": 0, "lost": []}
+
+
+def chunk(kind, body):
+    return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+
+PNG = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0))
+       + chunk(b"IDAT", zlib.compress(bytes(52))) + chunk(b"IEND", b""))
+
+
+def verdict(context):
+    good = not (CASE == "wrong_reward" and context == "client")
+    check = {"name": "coins", "expected": 10, "actual": 10 if good else 9, "passed": good}
+    points = []
+    if context == "client":
+        points = [{"name": "after", "kind": "screenshot", "caption": "After", "assertions": [check],
+                   "available": True, "mediaId": "0"}]
+    status = "passed" if good else "failed"
+    if CASE == "slow":
+        status = "timeout"
+    return {"status": status, "assertions": [check], "checkpoints": points,
+            "errors": [] if status == "passed" else ["coins: expected 10, got 9"], "ignored_errors": 0}
+
+
+def session(cmd, model):
+    op = cmd["op"]
+    if op == "start":
+        assert model == "Edit"
+        assert state["mode"] == "Edit", "started twice"
+        if CASE == "busy":
+            return {"busy": True}
+        state.update(mode="Play", id=cmd["id"], polls=0, asked=False)
+        state["starts"] += 1
+        if CASE == "takeover_start":
+            state["id"] = None
+        return {}
+    if state["mode"] == "Edit":
+        raise RuntimeError("DataModel unavailable")
+    if state["id"] != cmd["id"]:
+        return {"foreign": True}
+    if op == "attach":
+        return {"isolated": CASE != "leaky", "players": 1}
+    if op == "finish":
+        assert model == "Server"
+        state.update(mode="Edit", id=None)
+        return {}
+    if op == "run":
+        state.update(context=cmd["context"], polls=0)
+        return {"absent": True} if CASE == "client_only" and cmd["context"] == "server" else {}
+    assert op == "poll" and cmd["context"] == state["context"]
+    state["polls"] += 1
+    if CASE == "takeover":
+        state["id"] = None
+        return {"foreign": True}
+    if CASE == "user_stop":
+        state.update(mode="Edit", id=None)
+        raise RuntimeError("DataModel closed")
+    if CASE == "dropout" and state["polls"] == 1:
+        state["dropped"] = 3
+        raise RuntimeError("Studio is not connected")
+    if CASE == "crash":
+        os._exit(1)
+    if CASE == "hang":
+        return {}
+    if state["context"] == "client" and not cmd.get("reply"):
+        if CASE == "click":
+            return {"request": {"op": "click", "n": 1, "x": 5, "y": 6}}
+        if CASE == "shot":
+            return {"request": {"op": "capture", "n": 1, "name": "after"}}
+    return {"result": verdict(state["context"])}
+
+
+def lose_first(op):
+    """The connection dropped after Studio acted, so its first reply never arrives."""
+    if CASE == "lost_" + op and op not in state["lost"]:
+        state["lost"].append(op)
+        raise LookupError
+
+
+def execute(args):
+    code, model = args["code"], args["datamodel_type"]
+    found = re.search(r"^local cmd = .*?JSONDecode\(\[(=+)\[(.*?)\]\1\]\)$", code, re.M)
+    if not found:
+        assert model == "Edit"
+        rows = [{"path": "ReplicatedStorage/Shared", "class": "ModuleScript", "line": 1,
+                 "matches": CASE not in ("unsynced", "whitespace"),
+                 "trailing_whitespace_only": CASE == "whitespace"}]
+        return {"place": 42, "roots": ["ReplicatedStorage"], "count": 1, "scripts": rows}
+    cmd = json.loads(found[2])
+    result = {"ok": True, **session(cmd, model)}
+    lose_first(cmd["op"])
+    return result
+
+
+def call(name, args):
+    if CASE == "dropout" and state["dropped"]:
+        # Studio lost the bridge for a moment. The playtest goes on.
+        if name == "list_roblox_studios":
+            state["dropped"] -= 1
+            return json.dumps({"studios": []})
+        raise RuntimeError("Studio is not connected")
+    if name == "list_roblox_studios":
+        mode = "Play" if CASE == "manual" else state["mode"]
+        models = "Edit" if mode == "Edit" else "Client, Server"
+        lines = f"- Current Studio Mode: {mode}\n- Available DataModels: {models}"
+        return json.dumps({"studios": [{"id": "a", "placeId": 42, "mode": mode, "state": lines}]})
+    if name == "get_studio_state":
+        return "- Current Studio Mode: " + state["mode"]
+    if name == "execute_luau":
+        return json.dumps(execute(args))
+    assert name == "user_mouse_input", name
+    return "ok"
+
+
+for line in sys.stdin:
+    message = json.loads(line)
+    with open("calls", "a") as log:
+        log.write(line)
+    if "id" not in message:
+        continue
+    params = message["params"]
+    if message["method"] == "initialize":
+        result = {"protocolVersion": "2025-06-18"}
+    elif message["method"] == "tools/list":
+        result = {"tools": [{"name": "list_roblox_studios"}, {"name": "get_studio_state"}, {
+            "name": "execute_luau",
+            "inputSchema": {"properties": {"studio_id": {}, "datamodel_type": {}, "code": {}}}}]}
+    elif params["name"] == "screen_capture":
+        result = {"content": [{"type": "image", "data": base64.b64encode(PNG).decode()}]}
+    else:
+        try:
+            result = {"content": [{"type": "text", "text": call(params["name"], params["arguments"])}]}
+        except LookupError:
+            continue
+        except RuntimeError as error:
+            result = {"isError": True, "content": [{"type": "text", "text": str(error)}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
