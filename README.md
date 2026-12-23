@@ -111,3 +111,47 @@ in place and use the same XDG runtime directory for all agents.
 The lease only coordinates CLI processes. Manual Play, a changed target or an
 unconfirmed Edit state ends inspection without intervention. Automated Play,
 source sync and conditional cleanup remain disabled pending the task 00 gate.
+
+## Verify Studio sources
+
+Run `rbx-verify verify-sources --json` from the consumer project. Add a
+published place ID and a table mapping slash-separated Studio roots to
+existing project-relative directories. For example, a synthetic project
+could use the following configuration without any local checks.
+
+```toml
+inputs = ["src"]
+[studio]
+place_id = 42
+[studio.mappings]
+ReplicatedStorage = "src/shared"
+ServerScriptService = "src/server"
+"StarterPlayer/StarterPlayerScripts" = "src/player"
+"StarterPlayer/StarterCharacterScripts" = "src/character"
+```
+
+The verifier joins the same queue as `probe` (default `--wait-secs 120`).
+Within `--timeout-secs 30` it confirms a single Studio in Edit mode, runs a
+fixed read-only Luau reader in Edit and confirms the same Studio and place
+again. Initial discovery allows up to five seconds for Studio to reconnect
+to the bridge. The reader receives disk text as JSON data and returns
+compact differences to avoid bridge truncation. It never requires project modules, repairs scripts, publishes or
+controls Play. A pass describes that snapshot only. It grants no Play
+ownership. `status` rechecks disk inputs only.
+
+- Map entire, nonoverlapping Studio subtrees. Root segments accept ASCII
+  letters, digits and underscores. Even an empty directory checks for extra
+  scripts. Plain `.luau` maps to ModuleScript, `.local.luau` to LocalScript (Legacy),
+  and `.client.luau` and `.server.luau` to Script with Client and Server
+  RunContext respectively. Nested init scripts name their containing folder.
+- Editor text must agree with Source. Disk comparison normalizes CRLF to LF.
+  Trailing whitespace differences still fail and are labeled explicitly.
+  Reports retain paths and mismatch diagnostics without script bodies.
+  The bridge has a 4 MiB total response budget. Truncated or incomplete
+  snapshots cannot pass.
+- Source verification fingerprints mapped directories, config and all
+  declared inputs. Include tests, scenarios and dependencies in inputs.
+  A change while queued or inspecting invalidates the run even if reverted.
+- Exit 0 means matching sources, 1 differences, 2 configuration or dependency
+  error, 3 blocked target or unsupported reader, 4 stale, 5 timeout,
+  6 infrastructure failure and 130 cancellation.

@@ -1,4 +1,4 @@
-//! Read-only Studio diagnostic. The transport exposes no Play, Luau, log or capture calls.
+//! Read-only Studio diagnostic. Only verify-sources may request the fixed Edit reader.
 use crate::studio::{self, POLL, StudioLease};
 use serde_json::{Value, json};
 use std::sync::{
@@ -14,10 +14,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const PROTOCOL: &str = "2025-06-18";
 
-struct Bridge {
+pub(crate) struct Bridge {
     _lease: StudioLease,
     child: Child,
     replies: Receiver<Value>,
@@ -35,7 +35,7 @@ impl Drop for Bridge {
 }
 
 impl Bridge {
-    fn open(lease: StudioLease, deadline: Instant, cancel: Arc<AtomicBool>) -> Result<Self> {
+    pub fn open(lease: StudioLease, deadline: Instant, cancel: Arc<AtomicBool>) -> Result<Self> {
         let mut child = Command::new("roblox-studio-mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -135,7 +135,7 @@ impl Bridge {
     }
 }
 
-fn probe(place: u64, mut bridge: Bridge) -> Result<Value> {
+fn probe(place: u64, bridge: &mut Bridge) -> Result<Value> {
     let init = bridge.request(
         "initialize",
         json!({"protocolVersion":PROTOCOL,"capabilities":{},
@@ -183,20 +183,26 @@ fn probe(place: u64, mut bridge: Bridge) -> Result<Value> {
         "expected_place":place,"inputs":schemas,"identity":"inconclusive","ownership":"inconclusive",
         "conditional_stop":stop,"readiness":"inconclusive","log_scoping":"inconclusive",
         "viewport":"inconclusive","source_freshness":"inconclusive"});
-    if !schemas.contains_key("list_roblox_studios") {
+    confirm(place, bridge, &mut report)?;
+    Ok(report)
+}
+
+fn confirm(place: u64, bridge: &mut Bridge, report: &mut Value) -> Result<()> {
+    report["identity"] = json!("inconclusive");
+    if report["inputs"].get("list_roblox_studios").is_none() {
         report["identity"] = json!("unsupported");
-        return Ok(report);
+        return Ok(());
     }
     let list: Value = serde_json::from_str(&bridge.inspect(None)?)?;
     let studios = list["studios"].as_array().ok_or("invalid Studio list")?;
     report["studio_count"] = json!(studios.len());
     let [studio] = studios.as_slice() else {
         report["target"] = json!("closed or ambiguous");
-        return Ok(report);
+        return Ok(());
     };
     if studio["placeId"] != place {
         report["target"] = json!("wrong or unpublished place");
-        return Ok(report);
+        return Ok(());
     }
     let id = studio["id"]
         .as_str()
@@ -206,28 +212,103 @@ fn probe(place: u64, mut bridge: Bridge) -> Result<Value> {
     report["mode"] = studio["mode"].clone();
     if studio["mode"] != "Edit" {
         report["target"] = json!("busy or unknown mode");
-        return Ok(report);
+        return Ok(());
     }
-    if !schemas.contains_key("get_studio_state") {
+    if report["inputs"].get("get_studio_state").is_none() {
         report["identity"] = json!("unsupported");
-        return Ok(report);
+        return Ok(());
     }
     let state = bridge.inspect(Some(id))?;
     let again: Value = serde_json::from_str(&bridge.inspect(None)?)?;
     if state
         .lines()
         .any(|line| line.trim() == "- Current Studio Mode: Edit")
-        && again["studios"] == list["studios"]
+        && again["studios"].as_array().is_some_and(|items| matches!(items.as_slice(), [current] if current["id"] == id && current["placeId"] == place && current["mode"] == "Edit"))
     {
         report["identity"] = json!("supported");
         report["target"] = json!("stable Edit snapshot");
     } else {
         report["target"] = json!("changed or unconfirmed state")
     }
-    Ok(report)
+    Ok(())
 }
 
-fn inspect(place: u64, wait: u64, timeout: u64, report: &mut Value) -> Result<u8> {
+impl Bridge {
+    pub fn read_sources(
+        &mut self,
+        place: u64,
+        report: &mut Value,
+        roots: &[String],
+        sources: BTreeMap<&str, &str>,
+    ) -> Result<Option<String>> {
+        let mut details = probe(place, self)?;
+        // Studio reconnects to a newly launched MCP process on a ~3s interval.
+        // Retry only initial discovery, never a lost or ambiguous target.
+        let started = Instant::now();
+        while details["studio_count"] == 0 && started.elapsed() < Duration::from_secs(5) {
+            for _ in 0..10 {
+                std::thread::sleep(self.remaining()?.min(POLL));
+            }
+            confirm(place, self, &mut details)?;
+        }
+        for key in ["studio_id", "mode", "target", "identity", "studio_count"] {
+            report[key] = details[key].clone();
+        }
+        if details["identity"] != "supported" {
+            return Ok(None);
+        }
+        let schema = &details["inputs"]["execute_luau"];
+        if !["code", "studio_id", "datamodel_type"].iter().all(|key| {
+            schema
+                .as_array()
+                .is_some_and(|keys| keys.iter().any(|k| k == key))
+        }) {
+            report["target"] = json!("Edit source reader unsupported");
+            return Ok(None);
+        }
+        let id = details["studio_id"].clone();
+        // Encode roots as data. Never interpolate caller-provided Luau.
+        let encoded = serde_json::to_string(&(roots, sources))?;
+        let mut delimiter = String::from("=");
+        while encoded.contains(&format!("]{delimiter}]")) {
+            delimiter.push('=');
+        }
+        let code = format!(
+            "local place = {place}\nlocal payload = game:GetService(\"HttpService\"):JSONDecode([{delimiter}[{encoded}]{delimiter}])\n{}",
+            include_str!("read_sources.luau")
+        );
+        let reply = self.request(
+            "tools/call",
+            json!({
+                "name":"execute_luau",
+                "arguments":{"studio_id":id,"datamodel_type":"Edit","code":code}
+            }),
+        )?;
+        confirm(place, self, &mut details)?;
+        if details["identity"] != "supported" || details["studio_id"] != id {
+            report["identity"] = json!("inconclusive");
+            report["target"] = json!("Studio changed during source inspection");
+            return Ok(None);
+        }
+        if reply.get("isError").is_some_and(|v| v != false) {
+            return Err("Edit source inspection failed".into());
+        }
+        Ok(Some(
+            reply["content"][0]["text"]
+                .as_str()
+                .ok_or("missing Edit snapshot")?
+                .to_owned(),
+        ))
+    }
+}
+
+pub fn inspect(
+    place: u64,
+    wait: u64,
+    timeout: u64,
+    report: &mut Value,
+    operation: impl FnOnce(StudioLease, Instant, Arc<AtomicBool>, &mut Value) -> Result<u8>,
+) -> Result<u8> {
     let dir = crate::report::private_dir(true)?;
     let cancel = crate::runner::setup()?;
     let start = Instant::now();
@@ -249,27 +330,14 @@ fn inspect(place: u64, wait: u64, timeout: u64, report: &mut Value) -> Result<u8
     let deadline = Instant::now()
         .checked_add(Duration::from_secs(timeout))
         .ok_or("invalid inspection timeout")?;
-    let result =
-        Bridge::open(lease, deadline, cancel.clone()).and_then(|bridge| probe(place, bridge));
+    let result = operation(lease, deadline, cancel.clone(), report);
     if cancel.load(Ordering::Relaxed) {
         return Ok(130);
     }
     if Instant::now() >= deadline {
         return Ok(5);
     }
-    match result {
-        Ok(details) => {
-            report
-                .as_object_mut()
-                .unwrap()
-                .extend(details.as_object().unwrap().clone());
-            Ok(1)
-        }
-        Err(e) => {
-            report["error"] = json!(e.to_string());
-            Ok(2)
-        }
-    }
+    result
 }
 
 pub fn main(place: u64, wait: u64, timeout: u64) -> ExitCode {
@@ -284,7 +352,28 @@ pub fn main(place: u64, wait: u64, timeout: u64) -> ExitCode {
     let mut report = json!({"version":1,"job_id":format!("{}-{pid}",now.as_nanos()),"pid":pid,
         "project":std::env::current_dir().ok(),"expected_place":place,
         "live":"no-go","visual":"no-go","acquired":false,"cleanup":"not_required"});
-    let code = inspect(place, wait, timeout, &mut report).unwrap_or_else(|e| {
+    let code = inspect(
+        place,
+        wait,
+        timeout,
+        &mut report,
+        |lease, deadline, cancel, report| match Bridge::open(lease, deadline, cancel)
+            .and_then(|mut bridge| probe(place, &mut bridge))
+        {
+            Ok(details) => {
+                report
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(details.as_object().unwrap().clone());
+                Ok(1)
+            }
+            Err(e) => {
+                report["error"] = json!(e.to_string());
+                Ok(2)
+            }
+        },
+    )
+    .unwrap_or_else(|e| {
         report["error"] = json!(e.to_string());
         6
     });

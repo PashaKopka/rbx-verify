@@ -2,6 +2,7 @@ mod fingerprint;
 mod probe;
 mod report;
 mod runner;
+mod sources;
 mod studio;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
@@ -37,6 +38,13 @@ enum Action {
     Status,
     /// Read a retained job report
     Logs { id: String },
+    /// Compare mapped disk scripts with the existing Studio in Edit mode
+    VerifySources {
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
+        wait_secs: u64,
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
+        timeout_secs: u64,
+    },
     /// Explicit read-only Studio diagnostic
     Probe {
         place: u64,
@@ -54,6 +62,8 @@ struct Config {
     inputs: Vec<PathBuf>,
     defaults: Option<Vec<String>>,
     timeout_secs: Option<u64>,
+    studio: Option<sources::Settings>,
+    #[serde(default)]
     checks: BTreeMap<String, Check>,
 }
 #[derive(Deserialize)]
@@ -171,6 +181,7 @@ fn diagnostics(details: &Value) -> Value {
     json!(items)
 }
 fn execute(action: Option<Action>) -> Result<(u8, Value)> {
+    let mut verification = None;
     let names = match action {
         Some(Action::Init) => {
             fs::File::create_new(CONFIG)?.write_all(b"inputs = [\"src\"]\ntimeout_secs = 120\ndefaults = [\"analyze\"]\n\n[checks.analyze]\ncommand = [\"luau-analyze\", \"src\"]\n")?;
@@ -192,6 +203,13 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
             }
             return Ok((0, latest));
         }
+        Some(Action::VerifySources {
+            wait_secs,
+            timeout_secs,
+        }) => {
+            verification = Some((wait_secs, timeout_secs));
+            vec![]
+        }
         Some(Action::Check { names }) => names,
         None => vec![],
         Some(Action::Probe { .. }) => unreachable!(),
@@ -207,7 +225,21 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
     rerun.extend(names.clone());
     let mut report = json!({"version":1,"job_id":id,"project":env::current_dir()?,"report_path":path,"evidence":"local","rerun":rerun,"checks":[],"artifacts":Vec::<report::Artifact>::new()});
     let mut error_code = 2;
-    let code = check(&mut report, names, &mut error_code).unwrap_or_else(|e| {
+    let result = if let Some((wait, timeout)) = verification {
+        report["rerun"] = json!([
+            "rbx-verify",
+            "verify-sources",
+            "--wait-secs",
+            wait.to_string(),
+            "--timeout-secs",
+            timeout.to_string()
+        ]);
+        report["evidence"] = json!("studio_edit");
+        sources::run(&mut report, wait, timeout, &mut error_code)
+    } else {
+        check(&mut report, names, &mut error_code)
+    };
+    let code = result.unwrap_or_else(|e| {
         report["error"] = json!(format!("{e:#}"));
         error_code
     });
@@ -252,6 +284,18 @@ fn main() -> ExitCode {
         );
         if let Some(e) = r["error"].as_str() {
             println!("{e}")
+        }
+        if r["evidence"] == "studio_edit" {
+            println!(
+                "  place {} Studio {} fingerprint {}",
+                r["expected_place"], r["studio_id"], r["fingerprint"]
+            );
+            if let Some(target) = r["target"].as_str() {
+                println!("  {target}");
+            }
+            for issue in r["issues"].as_array().into_iter().flatten() {
+                println!("  {issue}");
+            }
         }
         for c in r["checks"].as_array().into_iter().flatten() {
             println!(
