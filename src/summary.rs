@@ -69,6 +69,9 @@ pub fn markdown(r: &Value) -> String {
         if let Some(e) = c["error"].as_str() {
             lines.push(format!("  - {}", code(&e.into())));
         }
+        if let Some(e) = c["device"]["restore_error"].as_str() {
+            lines.push(format!("  - Studio settings: {}", code(&e.into())));
+        }
         for a in list(&c["contexts"]).flat_map(|x| list(&x["assertions"])) {
             lines.push(format!(
                 "  - {} {}: expected {}, observed {}",

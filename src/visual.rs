@@ -78,6 +78,8 @@ pub struct Settings {
 #[serde(deny_unknown_fields)]
 struct Rule {
     scenario: String,
+    /// Applies only to runs with the same --device value.
+    device: Option<String>,
     checkpoint: String,
     profile: String,
     required: Vec<String>,
@@ -142,11 +144,17 @@ fn geometry(rule: &Rule, screen: Rect, layout: &Layout) -> Vec<Value> {
     issues
 }
 
+impl Rule {
+    fn run(&self) -> String {
+        crate::device::label(&self.scenario, self.device.as_deref())
+    }
+}
+
 impl Settings {
+    /// `names` are run labels such as `shop` or `shop@phone`.
     pub fn select(mut self, opts: &Options, names: &[String]) -> Result<Self> {
         self.checks.retain(|rule| {
-            names.contains(&rule.scenario)
-                && opts.viewport.as_ref().is_none_or(|p| p == &rule.profile)
+            names.contains(&rule.run()) && opts.viewport.as_ref().is_none_or(|p| p == &rule.profile)
         });
         let mut seen = BTreeSet::new();
 
@@ -163,7 +171,7 @@ impl Settings {
             ensure!(
                 !rule.profile.is_empty()
                     && !rule.checkpoint.is_empty()
-                    && seen.insert((&rule.scenario, &rule.profile, &rule.checkpoint)),
+                    && seen.insert((rule.run(), &rule.profile, &rule.checkpoint)),
                 "empty or duplicate visual checkpoint"
             );
             ensure!(
@@ -190,7 +198,7 @@ impl Settings {
         }
         for name in names {
             ensure!(
-                seen.iter().any(|(s, _, _)| *s == name),
+                seen.iter().any(|(s, _, _)| s == name),
                 "no matching visual checks for {name}"
             );
         }
@@ -200,7 +208,7 @@ impl Settings {
     pub fn observations(&self, scenario: &str) -> Value {
         let mut points = BTreeMap::<String, (BTreeSet<String>, BTreeSet<String>)>::new();
         for rule in &self.checks {
-            if rule.scenario == scenario {
+            if rule.run() == scenario {
                 let (selectors, profiles) = points.entry(rule.checkpoint.clone()).or_default();
                 selectors.extend(rule.required.iter().cloned());
                 profiles.insert(rule.profile.clone());
@@ -252,8 +260,8 @@ pub fn evaluate(
     for rule in &settings.checks {
         let [w, h] = settings.profiles[&rule.profile];
         let screen = [0, 0, w as i32, h as i32];
-        let mut check = json!({"name":format!("{}/{}/{}",rule.scenario,rule.checkpoint,rule.profile),
-            "scenario":rule.scenario,"checkpoint":rule.checkpoint,"profile":rule.profile,"requested":[w,h],"require_emulator":rule.require_emulator,
+        let mut check = json!({"name":format!("{}/{}/{}",rule.run(),rule.checkpoint,rule.profile),
+            "scenario":rule.run(),"checkpoint":rule.checkpoint,"profile":rule.profile,"requested":[w,h],"require_emulator":rule.require_emulator,
             "required":true,"evidence":"none","status":"blocked","device_rendered":false});
         let result = if opts.simulate {
             check["evidence"] = json!("simulated");
@@ -313,7 +321,7 @@ fn replay(
         .enumerate()
         .filter(|(_, a)| {
             a["kind"] == "screenshot"
-                && a["scenario"] == rule.scenario
+                && a["scenario"] == rule.run()
                 && a["checkpoint"] == rule.checkpoint
                 && (a["visual"]["profile"] == rule.profile
                     || a["visual"]["requested_profiles"]
@@ -358,7 +366,7 @@ fn replay(
             job,
             job["job_id"].as_str().unwrap(),
             &rule.checkpoint,
-            Some(&rule.scenario),
+            Some(&rule.run()),
             false,
             Some(index),
         )?;
@@ -392,7 +400,7 @@ fn replay(
                 write_diff(&path, screen, &diff)?;
                 check["diff"] = json!(path);
                 r["artifacts"].as_array_mut().unwrap().push(json!({"kind":"diff","status":"available","path":path,
-                    "scenario":rule.scenario,"checkpoint":rule.checkpoint,"profile":rule.profile,"source_artifact":check["artifact_id"]}));
+                    "scenario":rule.run(),"checkpoint":rule.checkpoint,"profile":rule.profile,"source_artifact":check["artifact_id"]}));
             }
         }
         Ok(())

@@ -3,8 +3,11 @@
 //! by StudioTestService inside the Play server, checked there before any Stop.
 use crate::{
     CONFIG, Config, Snapshot, capture,
+    device::{self, Device},
     probe::{self, Bridge},
-    report, sources,
+    report,
+    screen::{self, Recorder},
+    sources,
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -18,7 +21,7 @@ use std::{
 
 const START_SECS: u64 = 75;
 const CLEANUP_SECS: u64 = 30;
-const CLIP: Duration = Duration::from_secs(10);
+pub const CLIP: Duration = Duration::from_secs(30);
 const TICK: Duration = Duration::from_millis(100);
 /// Studio redials a lost bridge about every 3 seconds, so one empty list proves nothing.
 const RECONNECT: Duration = Duration::from_secs(12);
@@ -51,7 +54,9 @@ pub struct Settings {
 
 struct Scenario {
     observations: Value,
+    /// The scenario, with the device it runs on.
     name: String,
+    device: Option<Device>,
     source: String,
 }
 
@@ -67,6 +72,7 @@ pub fn prepare(
     report: &mut Value,
     selected: Option<String>,
     options: &crate::visual::Options,
+    devices: &[String],
     wait: u64,
     verify: bool,
     error_code: &mut u8,
@@ -107,6 +113,24 @@ pub fn prepare(
         }
         None => names,
     };
+    let devices: Vec<Option<Device>> = if devices.is_empty() {
+        vec![None]
+    } else {
+        let mut seen = HashSet::new();
+        for name in devices {
+            ensure!(seen.insert(name), "duplicate device {name}");
+        }
+        let parsed = devices.iter().map(|d| Device::parse(d).map(Some));
+        parsed.collect::<Result<_>>()?
+    };
+    let mut runs = vec![];
+    for name in &names {
+        for device in &devices {
+            let label = device::label(name, device.as_ref().map(|d| d.name.as_str()));
+            runs.push((name.clone(), device.clone(), label));
+        }
+    }
+    let labels: Vec<_> = runs.iter().map(|(_, _, label)| label.clone()).collect();
     let dir = Path::new("verification");
     if !plan.inputs.iter().any(|p| dir.starts_with(p)) {
         plan.inputs.push(dir.into());
@@ -123,13 +147,13 @@ pub fn prepare(
             config
                 .visual
                 .context("missing [visual]")?
-                .select(options, &names)?,
+                .select(options, &labels)?,
         )
     } else {
         None
     };
     let mut scenarios = vec![];
-    for name in &names {
+    for (name, device, label) in runs {
         let file = dir.join(format!("{name}.luau"));
         ensure!(file.is_file(), "missing scenario {}", file.display());
         let source = fs::read_to_string(&file)?;
@@ -143,22 +167,23 @@ pub fn prepare(
         }
         let reason = if !settings.isolated_startup {
             "live_execution_disabled"
-        } else if settings.players.get(name).is_some_and(|n| *n > 1) {
+        } else if settings.players.get(&name).is_some_and(|n| *n > 1) {
             "multiple_clients_unsupported"
         } else {
             "not_run"
         };
         report["checks"].as_array_mut().unwrap().push(json!({
-            "name":name, "file":file, "status":"blocked", "required":true,
+            "name":label, "file":file, "status":"blocked", "required":true,
             "skip_reason":reason, "checkpoints":[],
             "bundle_hash":blake3::hash(bundle(&source).as_bytes()).to_hex().as_str()
         }));
         scenarios.push(Scenario {
             observations: visual
                 .as_ref()
-                .map(|v| v.observations(name))
+                .map(|v| v.observations(&label))
                 .unwrap_or(Value::Null),
-            name: name.clone(),
+            name: label,
+            device,
             source,
         });
     }
@@ -253,6 +278,8 @@ pub fn prepare(
                 limit,
                 media: vec![],
                 dir: report::private_dir(false)?,
+                area: None,
+                restore: None,
             };
             let mut worst = 0;
             let mut started = false;
@@ -382,6 +409,32 @@ fn rank(a: u8, b: u8) -> u8 {
 enum Media {
     Frame(Vec<u8>),
     Clip(tempfile::TempDir, Vec<Duration>, Duration),
+    Recorded(tempfile::TempDir),
+}
+
+const RECORDING: &str = "clip.mp4";
+
+enum Recording {
+    /// Smooth, from Studio's own window.
+    Window(Recorder, tempfile::TempDir),
+    /// A few frames per second through the bridge, when the window is unavailable.
+    Bridge(Instant, tempfile::TempDir, Vec<Duration>),
+}
+
+/// Studio settings to put back after a scenario.
+#[derive(Default)]
+struct Restore {
+    device: Option<Value>,
+    close_gamepad: bool,
+}
+
+#[derive(Debug)]
+struct UnknownDevice(String);
+impl std::error::Error for UnknownDevice {}
+impl std::fmt::Display for UnknownDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// Why a scenario ended without a verdict.
@@ -418,6 +471,8 @@ struct Runner<'a> {
     limit: u64,
     media: Vec<Media>,
     dir: std::path::PathBuf,
+    area: Option<screen::Area>,
+    restore: Option<Restore>,
 }
 
 impl Runner<'_> {
@@ -459,6 +514,20 @@ impl Runner<'_> {
         let id = format!("{}-{index}", report["job_id"].as_str().unwrap());
         report["checks"][index]["session"] = json!(id);
         report["evidence"] = json!("studio_play");
+        self.area = None;
+        if let Some(device) = &scenario.device
+            && let Err(e) = self.simulate(&id, device)
+        {
+            report["checks"][index]["error"] = json!(e.to_string());
+            let code = self
+                .interrupted()
+                .unwrap_or(if e.is::<UnknownDevice>() { 2 } else { 6 });
+            self.unsimulate(&id, &mut report["checks"][index]);
+            return (code, true);
+        }
+        if let Some(device) = &scenario.device {
+            report["checks"][index]["device"] = device.plan();
+        }
         let result = self.play(report, index, scenario, &id);
         let interrupted = self.interrupted();
         let (mut code, lost) = match result {
@@ -484,6 +553,9 @@ impl Runner<'_> {
         if cleanup == "unconfirmed" {
             code = rank(code, 6);
         }
+        if cleanup != "left_alone" {
+            self.unsimulate(&id, &mut report["checks"][index]);
+        }
         // Encode after the session ended, so evidence never slows the game.
         if let Err(e) = self.keep(report, index, &scenario.name) {
             eprintln!("media: {e:#}");
@@ -491,6 +563,69 @@ impl Runner<'_> {
         (
             code,
             lost || cleanup != "ended" || matches!(code, 4 | 6 | 130),
+        )
+    }
+
+    /// Set up the device in Edit, so the game starts on it.
+    fn simulate(&mut self, id: &str, device: &Device) -> probe::Result<()> {
+        self.bridge.limit(30);
+        self.restore = Some(Restore::default());
+        let orientation = if device.portrait {
+            "Portrait"
+        } else {
+            "LandscapeRight"
+        };
+        let reply = self.command(
+            "Edit",
+            json!({"op":"device","id":id,"place":self.plan.place,"device":device.id,"orientation":orientation}),
+            "",
+        )?;
+        if let Some(known) = reply["unknown"].as_array() {
+            let known: Vec<_> = known.iter().filter_map(Value::as_str).collect();
+            return Err(Box::new(UnknownDevice(format!(
+                "Studio has no device {}. Use phone, tablet, console, controller, desktop or one of {}",
+                device.id,
+                known.join(", ")
+            ))));
+        }
+        let restore = self.restore.as_mut().unwrap();
+        restore.device = Some(reply["previous"].clone());
+        if device.gamepad {
+            let text = self.gamepad(true)?;
+            self.restore.as_mut().unwrap().close_gamepad = !text.contains("already open");
+        }
+        Ok(())
+    }
+
+    /// Give the user's own simulator settings back. Never changes the verdict.
+    fn unsimulate(&mut self, id: &str, check: &mut Value) {
+        let Some(restore) = self.restore.take() else {
+            return;
+        };
+        self.bridge.begin_cleanup(15);
+        let mut failed = vec![];
+        if restore.close_gamepad
+            && let Err(e) = self.gamepad(false)
+        {
+            failed.push(format!("Controller Emulator left open: {e}"));
+        }
+        if let Some(previous) = restore.device {
+            let command = json!({"op":"device","id":id,"place":self.plan.place,
+                "device":previous["device"],"orientation":previous["orientation"]});
+            if let Err(e) = self.command("Edit", command, "") {
+                failed.push(format!("Device Simulator not restored: {e}"));
+            }
+        }
+        if !failed.is_empty() {
+            check["device"]["restore_error"] = json!(failed.join("\n"));
+        }
+    }
+
+    fn gamepad(&mut self, open: bool) -> probe::Result<String> {
+        self.tool(
+            "open_plugin",
+            json!({"studio_id":self.studio,"data_model":"Standalone","plugin_type":"Feature",
+                "plugin_id":"ControlsEmulator","item_id":"Toggle","open":open}),
         )
     }
 
@@ -702,7 +837,7 @@ impl Runner<'_> {
         self.bridge.limit(self.limit + 20);
         let begun = Instant::now();
         let run = json!({"op":"run","id":id,"job":report["job_id"],"scenario":scenario.name,
-            "context":context,"visual":scenario.observations,"timeout":self.limit,"ignore":self.settings.ignore_errors,
+            "context":context,"visual":scenario.observations,"device":scenario.device.as_ref().map(Device::plan),"timeout":self.limit,"ignore":self.settings.ignore_errors,
             "screenshots":wants("screenshots"),"video":wants("video")});
         let reply = loop {
             // The server marker reaches the client a moment after attaching.
@@ -725,7 +860,7 @@ impl Runner<'_> {
         let mut answer = Value::Null;
         let mut done = 0;
         let mut misses = 0;
-        let mut recording: Option<(Instant, tempfile::TempDir, Vec<Duration>)> = None;
+        let mut recording: Option<Recording> = None;
         loop {
             let mut poll = json!({"op":"poll","id":id,"context":context});
             if !answer.is_null() {
@@ -775,7 +910,7 @@ impl Runner<'_> {
                 };
                 continue;
             }
-            if let Some((since, dir, times)) = &mut recording
+            if let Some(Recording::Bridge(since, dir, times)) = &mut recording
                 && since.elapsed() < CLIP
             {
                 let time = since.elapsed();
@@ -796,7 +931,7 @@ impl Runner<'_> {
     fn serve(
         &mut self,
         request: &Value,
-        recording: &mut Option<(Instant, tempfile::TempDir, Vec<Duration>)>,
+        recording: &mut Option<Recording>,
     ) -> probe::Result<Value> {
         match request["op"].as_str().unwrap_or_default() {
             "click" => self.input(
@@ -809,22 +944,53 @@ impl Runner<'_> {
                 "user_keyboard_input",
                 json!([{"action":"keyPress","key_code":request["key"]}]),
             ),
+            "pad" => self.input(
+                "user_keyboard_input",
+                json!([{"action":"keyDown","key_code":request["key"]},
+                    {"action":"wait","wait_time_ms":request["hold"]},
+                    {"action":"keyUp","key_code":request["key"]},
+                    {"action":"wait","wait_time_ms":50}]),
+            ),
+            "locate" => {
+                self.area = screen::locate()
+                    .inspect_err(|e| eprintln!("smooth video unavailable: {e:#}"))
+                    .ok()
+                    .filter(|area| area.shows(&request["size"]));
+                Ok(json!(self.area.is_some()))
+            }
             "capture" => {
                 let data = capture::frame(&mut self.bridge, &self.studio, "RbxVerifyShot")?;
                 self.media.push(Media::Frame(data));
                 Ok(json!((self.media.len() - 1).to_string()))
             }
             "begin_video" => {
-                *recording = Some((Instant::now(), tempfile::tempdir_in(&self.dir)?, vec![]));
+                let dir = tempfile::tempdir_in(&self.dir)?;
+                let window = self.area.take().and_then(|area| {
+                    Recorder::start(&area, &dir.path().join(RECORDING), CLIP)
+                        .inspect_err(|e| eprintln!("smooth video unavailable: {e:#}"))
+                        .ok()
+                });
+                *recording = Some(match window {
+                    Some(recorder) => Recording::Window(recorder, dir),
+                    None => Recording::Bridge(Instant::now(), dir, vec![]),
+                });
                 Ok(json!("recording"))
             }
             "end_video" => {
-                let (since, dir, times) = recording.take().ok_or("no recording")?;
-                if request["discard"] == true || times.len() < 2 {
-                    return Err("too few frames".into());
-                }
-                self.media
-                    .push(Media::Clip(dir, times, since.elapsed().min(CLIP)));
+                let clip = match recording.take().ok_or("no recording")? {
+                    _ if request["discard"] == true => return Err("discarded".into()),
+                    Recording::Window(recorder, dir) => {
+                        recorder.stop()?;
+                        Media::Recorded(dir)
+                    }
+                    Recording::Bridge(_, _, times) if times.len() < 2 => {
+                        return Err("too few frames".into());
+                    }
+                    Recording::Bridge(since, dir, times) => {
+                        Media::Clip(dir, times, since.elapsed().min(CLIP))
+                    }
+                };
+                self.media.push(clip);
                 Ok(json!((self.media.len() - 1).to_string()))
             }
             other => Err(format!("unknown host request {other}").into()),
@@ -832,21 +998,22 @@ impl Runner<'_> {
     }
 
     fn input(&mut self, tool: &str, actions: Value) -> probe::Result<Value> {
-        let reply = self.bridge.request(
-            "tools/call",
-            json!({"name":tool,"arguments":{
-                "studio_id":self.studio,"datamodel_type":"Client","actions":actions}}),
-        )?;
-        if reply.get("isError").is_some_and(|v| v != false) {
-            return Err(reply["content"][0]["text"]
-                .as_str()
-                .unwrap_or("input failed")
-                .chars()
-                .take(240)
-                .collect::<String>()
-                .into());
-        }
+        let arguments =
+            json!({"studio_id":self.studio,"datamodel_type":"Client","actions":actions});
+        self.tool(tool, arguments)?;
         Ok(json!(true))
+    }
+
+    fn tool(&mut self, name: &str, arguments: Value) -> probe::Result<String> {
+        let reply = self
+            .bridge
+            .request("tools/call", json!({"name":name,"arguments":arguments}))?;
+        let text = reply["content"][0]["text"].as_str();
+        if reply.get("isError").is_some_and(|v| v != false) {
+            let text = text.unwrap_or("Studio rejected the action");
+            return Err(text.chars().take(240).collect::<String>().into());
+        }
+        Ok(text.unwrap_or_default().into())
     }
 
     /// End only a session whose server still holds this run ID, then confirm Edit.
@@ -910,10 +1077,15 @@ impl Runner<'_> {
             let number = report["artifacts"].as_array().unwrap().len();
             let ext = if video { "mp4" } else { "png" };
             let path = self.dir.join(format!("{job}.{number}.{ext}"));
-            let saved = point["mediaId"]
+            let media = point["mediaId"]
                 .as_str()
                 .and_then(|id| id.parse::<usize>().ok())
-                .and_then(|i| self.media.get(i))
+                .and_then(|i| self.media.get(i));
+            let source = media.map(|m| match m {
+                Media::Recorded(_) => "studio_window",
+                _ => "studio_bridge",
+            });
+            let saved = media
                 .context("capture_unavailable")
                 .and_then(|m| store(m, &path));
             let mut artifact = json!({"kind":point["kind"],"scenario":scenario,
@@ -921,8 +1093,13 @@ impl Runner<'_> {
                 "assertions":evidence(&point["assertions"])});
             if !video && point["visual"].is_object() {
                 artifact["visual"] = point["visual"].clone();
-                // This transport observes only the active client, never a verified emulator.
-                artifact["visual"]["backend"] = json!("client");
+                // Studio itself named the device that was active at the checkpoint.
+                let wanted = report["checks"][index]["device"]["id"].as_str();
+                let emulated = wanted.is_some_and(|id| point["visual"]["device"] == id);
+                artifact["visual"]["backend"] = json!(if emulated { "emulator" } else { "client" });
+            }
+            if video {
+                artifact["source"] = json!(source);
             }
             match saved {
                 Ok(()) => {
@@ -973,6 +1150,7 @@ fn store(media: &Media, dest: &Path) -> Result<()> {
             capture::encode(tmp.path(), &["-i", "0.img", "-frames:v", "1", "0.png"])?;
             capture::save(&fs::read(tmp.path().join("0.png"))?, dest)
         }
+        Media::Recorded(dir) => capture::save(&fs::read(dir.path().join(RECORDING))?, dest),
         Media::Clip(dir, times, length) => {
             capture::clip(dir.path(), times, *length, "clip.mp4")?;
             capture::save(&fs::read(dir.path().join("clip.mp4"))?, dest)

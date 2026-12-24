@@ -37,6 +37,32 @@ if cmd.op == "start" then
 	return answer({ error = failure })
 end
 
+-- Choose the simulated device in Edit, so the game already starts on it.
+local function simulator() return game:GetService("StudioDeviceSimulatorService") end
+local function mobile(id)
+	if id == "default" then return false end
+	local form = simulator():GetDeviceInfoAsync(id).DeviceForm
+	return form == Enum.DeviceForm.Phone or form == Enum.DeviceForm.Tablet
+end
+if cmd.op == "device" then
+	assert(run:IsEdit() and game.PlaceId == cmd.place, "Edit target changed")
+	local devices = simulator()
+	local known = devices:GetDeviceListAsync()
+	if cmd.device ~= "default" and not table.find(known, cmd.device) then
+		return answer({ unknown = known })
+	end
+	local before = devices:GetDeviceAsync()
+	local previous = {
+		device = before,
+		orientation = if mobile(before) then devices:GetOrientationAsync().Name else nil,
+	}
+	devices:SetDeviceAsync(cmd.device)
+	if cmd.orientation and mobile(cmd.device) then
+		devices:SetOrientationAsync(Enum.ScreenOrientation[cmd.orientation])
+	end
+	return answer({ previous = previous })
+end
+
 if not owned() then return answer({ foreign = true }) end
 
 if cmd.op == "attach" then
@@ -96,25 +122,115 @@ local function host(op, data)
 	end
 end
 
-local fixture = {}
+local device = cmd.context == "client" and cmd.device
+local simulated = device and device.id ~= "default"
+local form = if simulated then simulator():GetDeviceInfoAsync(device.id).DeviceForm.Name else nil
+local touch = form == "Phone" or form == "Tablet"
+if simulated then
+	-- One game pixel per screenshot pixel.
+	simulator():SetScalingModeAsync(Enum.DeviceSimulatorScalingMode.ActualResolution)
+end
+
+local fixture = { device = device and device.name, form = form }
 if cmd.context == "client" then
-	-- Real viewport input at the centre of a visible control.
-	function fixture.click(target)
+	local input = game:GetService("UserInputService")
+	-- The centre of a control the player can see.
+	local function centre(target)
 		local node = target
 		while node and node:IsA("GuiObject") do
 			assert(node.Visible, target.Name .. " is hidden by " .. node.Name)
 			node = node.Parent
 		end
 		local screen = target:FindFirstAncestorOfClass("ScreenGui")
-		assert(screen and screen.Enabled, target.Name .. " is not on screen")
+		assert(screen, target.Name .. " is no longer in the UI. The game may have rebuilt it, so look it up again")
+		assert(screen.Enabled, target.Name .. " is not on screen")
 		local point = target.AbsolutePosition + target.AbsoluteSize / 2
 		-- Bridge input shares the coordinates of AbsolutePosition, below the top bar.
 		local size = workspace.CurrentCamera.ViewportSize - game:GetService("GuiService"):GetGuiInset()
 		assert(point.X >= 0 and point.X < size.X and point.Y < size.Y and point.Y >= size.Y - workspace.CurrentCamera.ViewportSize.Y,
 			target.Name .. " is outside the viewport")
+		return point
+	end
+	local finger
+	local function send(state, point)
+		if not finger then
+			finger = input:CreateVirtualInput()
+			finger.ScreenInsets = Enum.ScreenInsets.CoreUISafeInsets
+		end
+		finger:SendTouch(1, state, point)
+	end
+	-- Hold a finger on a control and optionally drag it by a pixel offset.
+	function fixture.drag(target, offset, seconds)
+		assert(touch, "touch needs --device phone or tablet")
+		local from = centre(target)
+		local length = math.clamp(seconds or 0.3, 0.05, 10)
+		send(Enum.UserInputState.Begin, from)
+		local ok, err = pcall(function()
+			local start = os.clock()
+			repeat
+				task.wait()
+				send(Enum.UserInputState.Change, from + offset * math.min(1, (os.clock() - start) / length))
+			until os.clock() - start >= length
+		end)
+		send(Enum.UserInputState.End, from + offset)
+		if not ok then error(err, 0) end
+	end
+	function fixture.tap(target, seconds)
+		assert(touch, "touch needs --device phone or tablet")
+		local point = centre(target)
+		send(Enum.UserInputState.Begin, point)
+		task.wait(math.clamp(seconds or 0.08, 0.05, 10))
+		send(Enum.UserInputState.End, point)
+	end
+	-- What a player does to press a control: a finger on phones, a mouse elsewhere.
+	function fixture.click(target)
+		if touch then return fixture.tap(target) end
+		assert(form ~= "Console", "a console has no mouse. Use t.fixture.button and t.fixture.stick")
+		local point = centre(target)
 		host("click", { x = math.round(point.X), y = math.round(point.Y) })
 	end
+	-- Studio turns mapped keys into gamepad input. Trust only what the game received.
+	local function gamepad(key, code, seconds)
+		assert(device and device.gamepad, "a gamepad needs --device controller or console")
+		local seen = false
+		local function check(event)
+			if event.UserInputType == Enum.UserInputType.Gamepad1 and event.KeyCode == code then seen = true end
+		end
+		local links = { input.InputBegan:Connect(check), input.InputChanged:Connect(check) }
+		local hold = math.round(math.clamp(seconds or 0.1, 0.05, 4) * 1000)
+		local ok, err
+		-- Studio can drop a press while the game is busy. Press again only if nothing arrived.
+		for _ = 1, 2 do
+			ok, err = pcall(host, "pad", { key = key, hold = hold })
+			local stop = os.clock() + 1
+			while ok and not seen and os.clock() < stop do task.wait() end
+			if seen or not ok then break end
+		end
+		for _, link in links do link:Disconnect() end
+		if not ok then error(err, 0) end
+		assert(seen, code.Name .. " never reached the game. Reset the mappings in Studio's Controller Emulator")
+	end
+	local BUTTONS = {
+		ButtonY = "Seven", ButtonX = "Eight", ButtonA = "Nine", ButtonB = "Zero",
+		DPadUp = "One", DPadLeft = "Two", DPadDown = "Three", DPadRight = "Four",
+		ButtonL2 = "E", ButtonL1 = "R", ButtonR2 = "P", ButtonR1 = "O",
+		ButtonL3 = "F", ButtonR3 = "H", ButtonSelect = "Q",
+	}
+	function fixture.button(code, seconds)
+		local name = if typeof(code) == "EnumItem" then code.Name else tostring(code)
+		gamepad(assert(BUTTONS[name], "unsupported gamepad button " .. name), Enum.KeyCode[name], seconds)
+	end
+	local STICKS = {
+		left = { up = "W", left = "A", down = "S", right = "D", code = "Thumbstick1" },
+		right = { up = "I", left = "J", down = "K", right = "L", code = "Thumbstick2" },
+	}
+	function fixture.stick(side, direction, seconds)
+		local stick = assert(STICKS[side], "expected the left or right stick")
+		assert(direction ~= "code" and stick[direction], "expected up, down, left or right")
+		gamepad(stick[direction], Enum.KeyCode[stick.code], seconds)
+	end
 	function fixture.key(code)
+		assert(not (device and device.gamepad), "keys act as gamepad buttons here. Use t.fixture.button")
 		host("key", { key = if typeof(code) == "EnumItem" then code.Name else tostring(code) })
 	end
 end
@@ -125,6 +241,11 @@ local function measure(selectors)
 	local root = game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui")
 	local size = workspace.CurrentCamera.ViewportSize
 	local inset = game:GetService("GuiService"):GetGuiInset()
+	if simulated then
+		-- Screenshots include the notch, which ViewportSize leaves out.
+		local area = game:GetService("GuiService"):GetInsetArea(Enum.ScreenInsets.None)
+		size, inset = Vector2.new(area.Width, area.Height), -area.Min
+	end
 	local function rect(node)
 		local pos, extent = node.AbsolutePosition, node.AbsoluteSize
 		return { math.round(pos.X + inset.X), math.round(pos.Y + inset.Y),
@@ -160,7 +281,10 @@ local function measure(selectors)
 		end
 		controls[path] = { rect = rect(target), visible = visible and screen, clips = clips }
 	end
-	return { viewport = { math.round(size.X), math.round(size.Y) }, controls = controls }
+	return {
+		viewport = { math.round(size.X), math.round(size.Y) }, controls = controls,
+		device = if simulated then simulator():GetDeviceAsync() else nil,
+	}
 end
 
 local observations = {}
@@ -186,6 +310,48 @@ local function capture(name)
 	observed.stable = ok and stable and afterOk and http:JSONEncode(before) == http:JSONEncode(after)
 	observed.requested_profiles = rule.profiles
 	observations[id] = observed
+	return id
+end
+
+-- Show the host where the viewport sits in Studio's window. The colour is gone
+-- before the recording starts. A device larger than the window is scaled down.
+-- That can move the viewport by a pixel and make a game rebuild its UI, so
+-- devices that fit are left alone.
+local scaled = false
+local function beginVideo(name)
+	local screen = Instance.new("ScreenGui")
+	screen.Name = "RbxVerifyMark"
+	screen.ScreenInsets = Enum.ScreenInsets.None
+	screen.DisplayOrder = 2147483647
+	local frame = Instance.new("Frame")
+	frame.Size = UDim2.fromScale(1, 1)
+	frame.BorderSizePixel = 0
+	frame.BackgroundColor3 = Color3.new(1, 0, 1)
+	frame.Parent = screen
+	screen.Parent = game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	task.wait(0.1)
+	pcall(function()
+		local area = simulated and game:GetService("GuiService"):GetInsetArea(Enum.ScreenInsets.None)
+		local whole = host("locate", { size = if area then { area.Width, area.Height } else nil })
+		if simulated and not whole then
+			scaled = true
+			simulator():SetScalingModeAsync(Enum.DeviceSimulatorScalingMode.FitToWindow)
+			task.wait(0.2)
+			host("locate", {})
+		end
+	end)
+	screen:Destroy()
+	task.wait(0.1)
+	return host("begin_video", { name = name })
+end
+local function endVideo(token, discard)
+	local ok, id = pcall(host, "end_video", { token = token, discard = discard })
+	if scaled then
+		scaled = false
+		simulator():SetScalingModeAsync(Enum.DeviceSimulatorScalingMode.ActualResolution)
+		task.wait(0.1)
+	end
+	if not ok then error(id, 0) end
 	return id
 end
 
@@ -233,10 +399,8 @@ task.spawn(function()
 		clock = os.clock, deadline = deadline, wait = task.wait, fixture = fixture,
 		cancelled = function() return box.Parent == nil end, errors = errors,
 		capture = if cmd.screenshots then capture else nil,
-		beginVideo = if cmd.video then function(name) return host("begin_video", { name = name }) end else nil,
-		endVideo = if cmd.video then function(token, discard)
-			return host("end_video", { token = token, discard = discard })
-		end else nil,
+		beginVideo = if cmd.video then beginVideo else nil,
+		endVideo = if cmd.video then endVideo else nil,
 	}, function() return spec end)
 	if not ok then
 		result = { status = "failed", assertions = {}, checkpoints = {}, errors = { tostring(result) } }

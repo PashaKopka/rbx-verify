@@ -1,5 +1,10 @@
 # rbx-verify
 
+Agents use this tool to test their Roblox changes in Studio and to show the
+result. Instructions for Claude and Codex are in
+[skills/rbx-verify/SKILL.md](skills/rbx-verify/SKILL.md). To install them, link
+that folder into `~/.agents/skills/` and from there into `~/.claude/skills/`.
+
 ## Local checks (Linux, Rust 2024)
 
 Build with `cargo build --locked`. Run the resulting `target/debug/rbx-verify`
@@ -234,7 +239,8 @@ return {
 - `t:expect(label, actual, expected)` compares and records. A function with
   no assertion fails.
 - `t.fixture.click(guiObject)` and `t.fixture.key(Enum.KeyCode.E)` send real
-  input from the client. A hidden or off-screen control is an error.
+  input from the client. A hidden or off-screen control is an error. Touch and
+  gamepad input are described under Devices and controllers.
 - `t:defer(fn)` registers cleanup, run in reverse order.
 - Console errors since this playtest started fail the scenario.
 - A failed client step adds a `failure` screenshot with `--screenshots`.
@@ -250,6 +256,41 @@ cargo test --locked -- --include-ignored
 luau tests/harness.luau
 lune run tests/session.luau
 ```
+
+## Devices and controllers
+
+`--device` works with `test` and `verify`. Each name gets its own playtest and
+is reported as `shop@phone`. Use that label with `screenshot --scenario`.
+
+```sh
+rbx-verify verify shop --device phone,tablet-portrait,console --video --json
+```
+
+| Name | Studio setup |
+| --- | --- |
+| `phone`, `tablet` | `iphone_16` and `ipad_10th_generation`, landscape |
+| `controller` | No simulated device, Controller Emulator open |
+| `console` | `xbox`, Controller Emulator open |
+| `desktop` | No simulated device |
+| Any Studio device ID | That device. An unknown ID lists all of them |
+
+Phones and tablets accept the suffix `-portrait`. Without `--device`, Studio
+stays as you left it.
+
+- The device is chosen in Edit through `StudioDeviceSimulatorService`, so the
+  game starts on it. Your own device, orientation and emulator window are put
+  back afterwards. If that fails, `device.restore_error` says so. A CLI that is
+  killed cannot restore them.
+- On phones and tablets `t.fixture.click` taps. `t.fixture.tap(gui, seconds)`
+  holds and `t.fixture.drag(gui, offset, seconds)` moves a finger. All three
+  use Roblox's `VirtualInput`.
+- `t.fixture.button("ButtonA", seconds)` and `t.fixture.stick("left", "up",
+  seconds)` press keys that the Controller Emulator turns into `Gamepad1`
+  input, for at most 4 seconds. The tool checks that the game received the
+  button and presses once more if nothing arrived. It expects the emulator's
+  default mappings. ButtonStart opens Roblox's own menu and is not offered.
+- Screenshots have the device's exact resolution, including the notch.
+- Simulation covers size, notch and input. It says nothing about real speed.
 
 ## Verify an edit with one command
 
@@ -337,8 +378,16 @@ Lookup rejects links, unexpected paths, expired files and files over
 seven days or above 500 MiB total, oldest first. Cleanup is opportunistic.
 Reports remain intact. Never upload media or store it in Git.
 
-Clips stop at 10 seconds. The bridge returns a few frames per second, so
-they show steps, not smooth motion.
+Clips record Studio's own window at 30 frames per second for up to 30 seconds,
+even while the window is on another workspace. This needs `ffmpeg` with x11grab
+and `xprop`. Before recording, the viewport turns magenta for a moment so the
+host can find and crop it. No other window is read. A device larger than
+Studio's viewport, such as `console`, is scaled down while recording, which can
+change its viewport by a pixel. Without these tools the clip
+falls back to a few frames per second from the bridge. The artifact's `source`
+is `studio_window` or `studio_bridge`.
+
+Studio's own `video_capture` tool answers `NoDeviceSupport` under Wine.
 
 ## Task 06 — Visual regression checks
 
@@ -392,12 +441,16 @@ rbx-verify test startup --visual --viewport desktop --simulate --json
 - **Simulation** uses only the supplied fixtures. Set `visible` to effective
   visibility and supply `clips` as a list of clipping ancestor rectangles.
 
+A rule with `device = "phone"` applies only to runs with `--device phone`, and
+the other way round. Set its profile to the device's resolution, such as
+`[852, 393]` for `phone` and `[1180, 820]` for `tablet`.
+
 Each selected scenario needs a rule. Omit `--viewport` to check all selected
-profiles against the same active client. The CLI does not resize Studio or
-select an emulator. A size mismatch, unstable layout or missing screenshot
-blocks coverage. Set `require_emulator = true` to demand device evidence.
-The current bridge cannot confirm emulator identity, so that requirement stays
-blocked even at matching dimensions. Exit 1 for a failed assertion takes
+profiles against the same active client. Without `--device` the CLI does not
+resize Studio. A size mismatch, unstable layout or missing screenshot
+blocks coverage. Set `require_emulator = true` to demand that Studio itself
+reported the simulated device at the checkpoint. Without `--device` that
+requirement stays blocked even at matching dimensions. Exit 1 for a failed assertion takes
 precedence over 3 for missing coverage. Inspect individual checks for both.
 
 To enable pixel comparisons, place an explicitly approved private RGB/RGBA

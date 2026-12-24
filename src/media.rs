@@ -17,7 +17,7 @@ pub fn request(report: &mut Value, screenshots: bool, video: bool) {
     report["media_request"] = json!({
         "screenshots": screenshots || video, "video": video,
         "status":"unavailable", "reason":"live_execution_disabled",
-        "limits":{"max_bytes": MAX_FILE, "video_ms":10000, "fps":12, "height":720}
+        "limits":{"max_bytes": MAX_FILE, "video_ms":crate::live::CLIP.as_millis() as u64, "fps":crate::screen::FPS, "height":720}
     });
 }
 

@@ -4,7 +4,7 @@ import base64, json, os, re, struct, sys, time, zlib
 
 CASE = os.environ["CASE"]
 SLOT = os.path.join(os.environ["XDG_RUNTIME_DIR"], "fake-play")
-state = {"mode": "Edit", "id": None, "polls": 0, "starts": 0, "context": "", "asked": False, "dropped": 0, "lost": []}
+state = {"mode": "Edit", "id": None, "polls": 0, "starts": 0, "context": "", "asked": False, "dropped": 0, "lost": [], "device": "ipad_a16", "pad": False}
 
 
 def chunk(kind, body):
@@ -20,7 +20,7 @@ def verdict(context):
     check = {"name": "coins", "expected": 10, "actual": 10 if good else 9, "passed": good}
     points = []
     if context == "client":
-        points = [{"name": "after", "kind": "screenshot", "caption": "After", "assertions": [check],
+        points = [{"name": "after", "kind": "video" if CASE == "clip" else "screenshot", "caption": "After", "assertions": [check],
                    "available": True, "mediaId": "0"}]
         if CASE.startswith("visual"):
             config = state["visual"]["after"]
@@ -30,6 +30,7 @@ def verdict(context):
                 "stable": CASE != "visual_unstable",
                 "controls": [] if CASE == "visual_missing" else {
                     "Shop/Buy": {"rect": [0, 0, 3, 3], "visible": True}},
+                "device": "default" if CASE == "visual_reset" else state["device"],
             }
     status = "passed" if good else "failed"
     if CASE == "slow":
@@ -47,6 +48,7 @@ def verdict(context):
 
 def session(cmd, model):
     op = cmd["op"]
+    assert cmd["id"], "every command names its run"
     if op == "start":
         assert model == "Edit"
         assert state["mode"] == "Edit", "started twice"
@@ -61,6 +63,12 @@ def session(cmd, model):
         if CASE == "takeover_start":
             state["id"] = None
         return {}
+    if op == "device":
+        assert model == "Edit" and state["mode"] == "Edit"
+        if cmd["device"] not in ("default", "iphone_16", "ipad_a16", "xbox"):
+            return {"unknown": ["iphone_16", "ipad_a16", "xbox"]}
+        before, state["device"] = state["device"], cmd["device"]
+        return {"previous": {"device": before, "orientation": "LandscapeRight"}}
     if state["mode"] == "Edit":
         raise RuntimeError("DataModel unavailable")
     if state["id"] != cmd["id"]:
@@ -74,6 +82,9 @@ def session(cmd, model):
         state.update(mode="Edit", id=None)
         return {}
     if op == "run":
+        if cmd["device"]:
+            assert cmd["device"]["id"] == state["device"]
+            assert cmd["device"]["gamepad"] == state["pad"]
         state.update(context=cmd["context"], polls=0, visual=cmd.get("visual"))
         return {"absent": True} if CASE == "client_only" and cmd["context"] == "server" else {}
     assert op == "poll" and cmd["context"] == state["context"]
@@ -94,8 +105,16 @@ def session(cmd, model):
     if state["context"] == "client" and not cmd.get("reply"):
         if CASE == "click":
             return {"request": {"op": "click", "n": 1, "x": 5, "y": 6}}
+        if CASE == "pad":
+            return {"request": {"op": "pad", "n": 1, "key": "Eight", "hold": 100}}
+        if CASE == "clip" and state["polls"] == 1:
+            return {"request": {"op": "begin_video", "n": 1, "name": "spin"}}
         if CASE in ("shot", "shared", "noshot") or CASE.startswith("visual"):
             return {"request": {"op": "capture", "n": 1, "name": "after"}}
+    if CASE == "clip" and state["context"] == "client" and state["polls"] < 8:
+        if state["polls"] == 7:
+            return {"request": {"op": "end_video", "n": 2}}
+        return {}
     return {"result": verdict(state["context"])}
 
 
@@ -139,6 +158,16 @@ def call(name, args):
         return json.dumps(execute(args))
     if name == "screen_capture":
         raise RuntimeError("viewport hidden")
+    if name == "open_plugin":
+        assert args["plugin_id"] == "ControlsEmulator" and state["mode"] == "Edit"
+        if args["open"] and CASE == "pad_open":
+            state["pad"] = True
+            return "Plugin is already open, so nothing was changed"
+        state["pad"] = args["open"]
+        return "Opened" if args["open"] else "Closed"
+    if name == "user_keyboard_input":
+        assert [a["action"] for a in args["actions"]] == ["keyDown", "wait", "keyUp", "wait"]
+        return "ok"
     assert name == "user_mouse_input", name
     return "ok"
 

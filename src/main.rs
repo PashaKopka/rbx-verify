@@ -1,11 +1,13 @@
 mod capture;
 mod cloud;
+mod device;
 mod fingerprint;
 mod live;
 mod media;
 mod probe;
 mod report;
 mod runner;
+mod screen;
 mod sources;
 mod studio;
 mod summary;
@@ -55,6 +57,9 @@ enum Action {
         visual: bool,
         #[arg(long, requires = "visual")]
         viewport: Option<String>,
+        /// Run on simulated devices: phone, tablet, console, controller, desktop or a Studio device ID
+        #[arg(long, value_delimiter = ',')]
+        device: Vec<String>,
         /// Maximum time waiting for shared Studio access
         #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
         wait_secs: u64,
@@ -64,6 +69,9 @@ enum Action {
         scenario: Option<String>,
         #[command(flatten)]
         visual: visual::Options,
+        /// Run on simulated devices: phone, tablet, console, controller, desktop or a Studio device ID
+        #[arg(long, value_delimiter = ',')]
+        device: Vec<String>,
         #[arg(long)]
         screenshots: bool,
         /// Request a short clip with checkpoint screenshots as fallback
@@ -362,9 +370,18 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
             screenshots,
             video,
             visual,
+            device,
             wait_secs,
         }) => {
-            live_test = Some((scenario, screenshots, video, visual, wait_secs, false));
+            live_test = Some((
+                scenario,
+                screenshots,
+                video,
+                visual,
+                device,
+                wait_secs,
+                false,
+            ));
             vec![]
         }
         Some(Action::Verify {
@@ -373,10 +390,19 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
             video,
             visual,
             viewport,
+            device,
             wait_secs,
         }) => {
             let options = visual::Options::request(visual, viewport);
-            live_test = Some((scenario, screenshots, video, options, wait_secs, true));
+            live_test = Some((
+                scenario,
+                screenshots,
+                video,
+                options,
+                device,
+                wait_secs,
+                true,
+            ));
             vec![]
         }
         Some(Action::Check { names }) => names,
@@ -409,10 +435,14 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
         ]);
         report["evidence"] = json!("none");
         cloud::run(&mut report, &request, &mut error_code)
-    } else if let Some((scenario, screenshots, video, visual, wait, verify)) = live_test {
+    } else if let Some((scenario, screenshots, video, visual, devices, wait, verify)) = live_test {
         report["rerun"] = json!(["rbx-verify", if verify { "verify" } else { "test" }]);
         if let Some(name) = &scenario {
             report["rerun"].as_array_mut().unwrap().push(json!(name));
+        }
+        if !devices.is_empty() {
+            let args = report["rerun"].as_array_mut().unwrap();
+            args.extend([json!("--device"), json!(devices.join(","))]);
         }
         report["evidence"] = json!("none");
         if visual.visual {
@@ -425,6 +455,7 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
             &mut report,
             scenario,
             &visual,
+            &devices,
             wait,
             verify,
             &mut error_code,

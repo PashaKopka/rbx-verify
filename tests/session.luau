@@ -4,6 +4,8 @@ local fs = require("@lune/fs")
 local luau = require("@lune/luau")
 local serde = require("@lune/serde")
 local task = require("@lune/task")
+local roblox = require("@lune/roblox")
+local Vector2, Enum = roblox.Vector2, roblox.Enum
 
 local driver = fs.readFile("src/session.luau")
 local harness = fs.readFile("src/harness.luau")
@@ -36,7 +38,35 @@ local function world(args)
 		item.AbsoluteSize = { X = 20, Y = 10 }
 	end
 	panel.ClipsDescendants, panel.Visible = true, false
-	w.button = button
+	w.button, w.panel = button, panel
+	function button:FindFirstAncestorOfClass() return screen end
+	-- A device simulator, and a gamepad that hears the keys the host sends.
+	w.sim = { device = "ipad", orientation = Enum.ScreenOrientation.Portrait }
+	local forms = { iphone = "Phone", ipad = "Tablet", xbox = "Console" }
+	local simulator = {
+		GetDeviceListAsync = function() return { "iphone", "ipad", "xbox" } end,
+		GetDeviceInfoAsync = function(_, id) return { DeviceForm = Enum.DeviceForm[forms[id]] } end,
+		GetDeviceAsync = function() return w.sim.device end,
+		SetDeviceAsync = function(_, id) w.sim.device = id end,
+		GetOrientationAsync = function() return w.sim.orientation end,
+		SetOrientationAsync = function(_, value) w.sim.orientation = value end,
+		SetScalingModeAsync = function(_, mode) w.sim.mode = mode.Name end,
+	}
+	local listeners = {}
+	local signal = { Connect = function(_, fn)
+		listeners[fn] = true
+		return { Disconnect = function() listeners[fn] = nil end }
+	end }
+	function w.press(code)
+		for fn in listeners do fn({ UserInputType = Enum.UserInputType.Gamepad1, KeyCode = code }) end
+	end
+	w.touches = {}
+	local input = {
+		InputBegan = signal, InputChanged = signal,
+		CreateVirtualInput = function()
+			return { SendTouch = function(_, _, state, point) table.insert(w.touches, { state.Name, point }) end }
+		end,
+	}
 	w.tests = {
 		EditModeActive = true,
 		GetTestArgs = function() return args end,
@@ -53,16 +83,22 @@ local function world(args)
 				IsEdit = function() return side == "edit" end,
 				IsServer = function() return side ~= "client" end,
 			},
-			GuiService = { GetGuiInset = function() return { X = 0, Y = 36 } end },
+			UserInputService = input, StudioDeviceSimulatorService = simulator,
+			GuiService = {
+				GetGuiInset = function() return if w.vectors then Vector2.new(0, 36) else { X = 0, Y = 36 } end,
+				-- A 40 pixel notch on the left.
+				GetInsetArea = function() return { Min = Vector2.new(-40, -36), Width = 480, Height = 300 } end,
+			},
 			StudioTestService = w.tests, ReplicatedStorage = storage,
 			ServerScriptService = server, ServerStorage = private,
 			Players = { LocalPlayer = player, GetPlayers = function() return { player } end },
 			LogService = { GetLogHistory = function() return w.log end },
 		}
 		local env = {
-			workspace = { CurrentCamera = { ViewportSize = { X = 400, Y = 300 } } },
+			workspace = { CurrentCamera = { ViewportSize = if w.vectors then Vector2.new(400, 300) else { X = 400, Y = 300 } } },
+			typeof = roblox.typeof or typeof, Vector2 = Vector2,
 			game = { PlaceId = 42, GetService = function(_, name) return assert(services[name], name) end },
-			Enum = { MessageType = { MessageError = "error" } },
+			Enum = setmetatable({ MessageType = { MessageError = "error" } }, { __index = function(_, k) return Enum[k] end }),
 			Instance = { new = function()
 				return setmetatable({}, {
 					__index = node(""),
@@ -126,7 +162,7 @@ assert(not w.ended, "a stale watchdog must not end a replacement")
 
 local function finish(world_, side, answer)
 	local done = answer and answer.n or 0
-	for _ = 1, 60 do
+	for _ = 1, 90 do
 		local state = world_.call(side, cmd("poll", { context = side, reply = answer }))
 		answer = nil
 		if state.result then return state.result end
@@ -194,5 +230,69 @@ for _, moving in { false, true } do
 	assert(observation.stable == not moving and observation.viewport[1] == 400)
 	local button = observation.controls[path]
 	assert(not button.visible and button.rect[2] == 40 and button.clips[1][3] == 20)
+end
+
+-- The device is set in Edit only, and its predecessor is handed back.
+w = world(ours)
+local set = w.call("edit", cmd("device", { device = "iphone", orientation = "LandscapeRight" }))
+assert(set.previous.device == "ipad" and set.previous.orientation == "Portrait")
+assert(w.sim.device == "iphone" and w.sim.orientation == Enum.ScreenOrientation.LandscapeRight)
+assert(#w.call("edit", cmd("device", { device = "nokia" })).unknown == 3 and w.sim.device == "iphone")
+assert(not pcall(w.call, "client", cmd("device", { device = "ipad" })))
+
+local PRESS = "local b = game:GetService('Players').LocalPlayer:FindFirstChildOfClass('PlayerGui')"
+	.. ":GetChildren()[1]:GetChildren()[1]:GetChildren()[1]\n"
+local function on(device, body, extra)
+	local fresh = world(ours)
+	fresh.vectors = true
+	fresh.panel.Visible = true
+	fresh.button.AbsolutePosition, fresh.button.AbsoluteSize = Vector2.new(0, 4), Vector2.new(20, 10)
+	fresh.sim.device = device.id
+	fresh.call("server", cmd("attach"))
+	local options = { context = "client", timeout = 5, device = device }
+	for key, value in extra or {} do options[key] = value end
+	fresh.call("client", cmd("run", options), "return { client = function(t) " .. PRESS .. body .. " t:expect('ok', 1, 1) end }")
+	return fresh
+end
+local phone = { name = "phone", id = "iphone", gamepad = false }
+local pad = { name = "controller", id = "default", gamepad = true }
+
+-- click is a finger on a phone. The same scenario needs no change.
+w = on(phone, "t.fixture.click(b)")
+assert(finish(w, "client").status == "passed")
+assert(#w.touches == 2 and w.touches[1][1] == "Begin" and w.touches[2][1] == "End")
+assert(w.touches[1][2] == Vector2.new(10, 9) and w.sim.mode == "ActualResolution")
+w = on(phone, "t.fixture.drag(b, Vector2.new(30, 0), 0.05)")
+assert(finish(w, "client").status == "passed")
+assert(w.touches[#w.touches][1] == "End" and w.touches[#w.touches][2] == Vector2.new(40, 9))
+
+-- Layouts are measured in screenshot pixels, notch included.
+w = on(phone, "t:checkpoint('after')", { screenshots = true,
+	visual = { after = { selectors = { path }, profiles = { "phone" } } } })
+_, request = finish(w, "client")
+result = finish(w, "client", { n = request.n, value = "0" })
+local seen = result.checkpoints[1].visual
+assert(seen.device == "iphone" and seen.viewport[1] == 480 and seen.controls[path].rect[1] == 40)
+
+-- Gamepad input counts only when the game received that button.
+for _, received in { true, false } do
+	w = on(pad, "t.fixture.button(Enum.KeyCode.ButtonX)")
+	_, request = finish(w, "client")
+	assert(request.op == "pad" and request.key == "Eight" and request.hold == 100)
+	w.press(if received then Enum.KeyCode.ButtonX else Enum.KeyCode.ButtonA)
+	local again
+	result, again = finish(w, "client", { n = request.n, value = true })
+	assert((again ~= nil) == not received, "pressed again only when nothing arrived")
+	if again then result = finish(w, "client", { n = again.n, value = true }) end
+	assert(result.status == if received then "passed" else "failed")
+end
+w = on(pad, "t.fixture.stick('left', 'up', 9)")
+_, request = finish(w, "client")
+assert(request.key == "W" and request.hold == 4000)
+for body, device in {
+	["t.fixture.button('ButtonX')"] = phone, ["t.fixture.key('E')"] = pad, ["t.fixture.tap(b)"] = pad,
+	["t.fixture.click(b)"] = { name = "console", id = "xbox", gamepad = true },
+} do
+	assert(finish(on(device, body), "client").status == "failed", body)
 end
 print("Studio session checks passed")

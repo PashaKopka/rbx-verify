@@ -49,6 +49,8 @@ fn invoke(dir: &tempfile::TempDir, case: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rbx-verify"));
     cmd.current_dir(root)
         .env("CASE", case)
+        // Never record the desktop this test runs on.
+        .env_remove("DISPLAY")
         .env("PATH", format!("{}:/usr/bin", root.display()))
         .env("XDG_RUNTIME_DIR", root.join("runtime"))
         .env("XDG_STATE_HOME", root.join("state"));
@@ -196,6 +198,86 @@ fn input_and_requested_evidence() {
             .unwrap()
             .is_empty()
     );
+}
+
+fn plugin(job: &Job) -> Vec<bool> {
+    let calls = fs::read_to_string(job.dir.path().join("calls")).unwrap();
+    let calls = calls
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap());
+    calls
+        .filter(|c| c["params"]["name"] == "open_plugin")
+        .map(|c| c["params"]["arguments"]["open"].as_bool().unwrap())
+        .collect()
+}
+
+#[test]
+fn runs_each_device_and_restores_studio() {
+    let job = run("ok", ONE, &["--device", "phone,console"], 0);
+    let checks = &job.report["checks"];
+    assert_eq!(checks[0]["name"], "shop@phone");
+    assert_eq!(checks[0]["device"]["id"], "iphone_16");
+    assert_eq!(checks[1]["name"], "shop@console");
+    assert_eq!(checks[1]["cleanup"], "ended");
+    // Set and restored around each of the two playtests.
+    assert_eq!(count(&job, "device"), 4);
+    assert_eq!(plugin(&job), [true, false]);
+    let rerun = job.report["rerun"].as_array().unwrap();
+    assert_eq!(rerun[rerun.len() - 1], "phone,console");
+
+    // An emulator the user opened stays open, and gamepad input reaches Studio.
+    assert_eq!(
+        plugin(&run("pad_open", ONE, &["--device", "controller"], 0)),
+        [true]
+    );
+    run("pad", ONE, &["--device", "controller"], 0);
+    // A failed scenario restores the device too.
+    assert_eq!(
+        count(
+            &run("wrong_reward", ONE, &["--device", "phone"], 1),
+            "device"
+        ),
+        2
+    );
+}
+
+#[test]
+fn rejects_devices_it_cannot_simulate() {
+    let job = run("ok", ONE, &["--device", "iphone_99"], 2);
+    let error = job.report["checks"][0]["error"].as_str().unwrap();
+    assert!(error.contains("ipad_a16"), "{error}");
+    assert_eq!((count(&job, "start"), count(&job, "device")), (0, 1));
+    for bad in ["console-portrait", "phone,phone", "a/b"] {
+        let job = run("ok", ONE, &["--device", bad], 2);
+        assert!(job.commands.is_empty(), "{bad}");
+    }
+}
+
+#[test]
+fn visual_rules_can_target_a_device() {
+    let live = format!(
+        "{ONE}\n[visual.profiles]\nphone = [4, 4]\n[[visual.checks]]\nscenario = \"shop\"\ndevice = \"phone\"\ncheckpoint = \"after\"\nprofile = \"phone\"\nrequire_emulator = true\nrequired = [\"Shop/Buy\"]"
+    );
+    let args = ["--device", "phone", "--visual"];
+    let job = run("visual", &live, &args, 0);
+    assert_eq!(job.report["checks"][1]["name"], "shop@phone/after/phone");
+    assert_eq!(job.report["checks"][1]["device_rendered"], true);
+    // The device was switched off during the run.
+    let job = run("visual_reset", &live, &args, 3);
+    assert_eq!(
+        job.report["checks"][1]["skip_reason"],
+        "emulator_unavailable"
+    );
+    // The rule does not cover a run without the device.
+    run("visual", &live, &["--visual"], 2);
+}
+
+#[test]
+fn clips_fall_back_to_the_bridge() {
+    let job = run("clip", ONE, &["--video"], 0);
+    let clip = &job.report["artifacts"][0];
+    assert_eq!(clip["status"], "available", "{clip}");
+    assert_eq!(clip["source"], "studio_bridge");
 }
 
 #[test]
