@@ -2,6 +2,7 @@ mod capture;
 mod cloud;
 mod device;
 mod fingerprint;
+mod focus;
 mod live;
 mod media;
 mod open;

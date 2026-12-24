@@ -53,6 +53,7 @@ rbx-verify verify menu --video --device console         # with a controller
 You don't need to open Studio or press Play. The command opens Studio and the
 place when they are closed, starts its own playtest and ends it. It never ends a
 playtest you started, never closes Studio and never saves or publishes your game.
+On Hyprland, Studio stays in the background and does not take the keyboard focus.
 
 | Command | What it does |
 | --- | --- |

@@ -129,6 +129,27 @@ fn cancelled_and_dead_waiters_and_crashed_holder() {
 }
 
 #[test]
+fn studio_stays_in_the_background_only_during_a_run() {
+    let q = Queue::new();
+    let exe = q.0.path().join("hyprctl");
+    fs::write(&exe, "#!/bin/sh\necho \"$4\" >> \"$QUEUE_TRACE\"\n").unwrap();
+    fs::set_permissions(exe, fs::Permissions::from_mode(0o700)).unwrap();
+    let holder = q.holder();
+    let waiter = q.spawn(1, "edit", &[]);
+    until(|| q.tickets() == 1);
+    cancel(holder);
+    finish(waiter, 1);
+    let trace = q.trace();
+    let lines: Vec<_> = trace.lines().collect();
+    let [on, "start 0", off, on_again, "start 1", "end 1", off_again] = lines[..] else {
+        panic!("{trace}");
+    };
+    assert!(on.contains("enabled=true") && on.contains("focus_on_activate=false"));
+    assert!(off.contains("enabled=false"));
+    assert_eq!((on, off), (on_again, off_again));
+}
+
+#[test]
 fn bounded_wait_and_inspection() {
     let q = Queue::new();
     let holder = q.holder();

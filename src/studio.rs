@@ -13,6 +13,8 @@ use std::{
 pub const POLL: Duration = Duration::from_millis(25);
 
 pub struct StudioLease {
+    // Dropped before the lock, so it never ends the next holder's rule.
+    _background: crate::focus::Background,
     _lock: File,
 }
 
@@ -122,7 +124,10 @@ pub fn acquire(
                         .as_millis()
                 );
                 writeln!(owner, "{metadata}")?;
-                return Ok(StudioLease { _lock: owner });
+                return Ok(StudioLease {
+                    _background: crate::focus::Background::start(),
+                    _lock: owner,
+                });
             }
             gate.unlock()?;
         }

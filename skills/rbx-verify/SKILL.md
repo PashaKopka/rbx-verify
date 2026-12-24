@@ -26,6 +26,7 @@ playtest and ends it. Nobody should press Play.
 
 - Opening can take a few minutes. If it fails, `error` says what the user must
   do, such as signing in to Studio.
+- On Hyprland, Studio does not take the keyboard focus during a run.
 - Studio stays open afterwards. Leave it open, and never close it yourself.
 - A Studio with another project open is left alone. A second one is started.
 - If the run is blocked because someone is playing, leave that playtest alone.
