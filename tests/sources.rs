@@ -68,7 +68,7 @@ ServerScriptService = "server"
         .env("XDG_STATE_HOME", root)
         .env_remove("QUEUE_TRACE")
         .env("CASE", case)
-        .args(["verify-sources", "--json"])
+        .args(["verify-sources", "--no-open", "--json"])
         .output()
         .unwrap();
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();

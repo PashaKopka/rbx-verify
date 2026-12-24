@@ -1,0 +1,438 @@
+.TH RBX-VERIFY 1 "2026-12-24" "rbx-verify 0.1.0" "User Commands"
+.SH NAME
+rbx-verify \- test Roblox changes in a real Studio playtest
+.SH SYNOPSIS
+.B rbx-verify
+.RB [ \-\-json ]
+.I command
+.RI [ options ]
+.SH DESCRIPTION
+.B rbx-verify
+plays scripted scenarios in Roblox Studio with real clicks, taps, keys and
+gamepad input, and keeps screenshots and videos as proof.
+It is made for coding agents: one command after a change returns a verdict and
+Markdown to paste into the reply.
+.PP
+Run it from the root of a project that has an
+.I rbx-verify.toml
+(see
+.BR CONFIGURATION ).
+.PP
+Studio and the place are opened when they are closed, and stay open afterwards.
+Nobody has to press Play: the command starts its own playtest and ends it.
+A playtest started by a person is never touched.
+All agents of one user share Studio through a queue.
+.SH QUICK START
+.nf
+rbx\-verify doctor                         # what is missing here?
+rbx\-verify init \-\-place 123456789         # create rbx\-verify.toml
+rbx\-verify verify\-sources                 # is Studio in sync with the disk?
+rbx\-verify verify shop \-\-screenshots \-\-json
+.fi
+.SH COMMANDS
+.TP
+.B verify \fR[\fIscenario\fR] [\fIoptions\fR]
+The command to run after every change.
+Runs the local checks, opens Studio if needed, compares its scripts with the
+disk, plays the scenario and judges the evidence.
+All scenarios run when none is named.
+Needs
+.BR [checks] ,
+.B [studio]
+and
+.BR [live] .
+A requested screenshot that is missing blocks the result.
+.TP
+.B test \fR[\fIscenario\fR] [\fIoptions\fR]
+Plays scenarios without the local checks.
+.TP
+.B check \fR[\fIname\fR ...]
+Runs only the local commands under
+.BR [checks] .
+Never contacts Studio.
+.TP
+.B verify\-sources \fR[\fB\-\-wait\-secs\fR \fIN\fR] [\fB\-\-timeout\-secs\fR \fIN\fR] [\fB\-\-no\-open\fR]
+Lists differences between Studio's scripts and the disk. Changes nothing.
+.TP
+.B doctor
+Lists the tools and project parts that are ready or missing, with the fix.
+Never contacts Studio.
+.TP
+.B init \fR[\fB\-\-place\fR \fIID\fR]
+Creates a starter
+.IR rbx\-verify.toml .
+Never overwrites one.
+.TP
+.B screenshot \fIjob\fR \fIcheckpoint\fR [\fB\-\-scenario\fR \fIname\fR] [\fB\-\-video\fR]
+Finds a picture or video of an earlier job.
+A scenario that ran on a device is named
+.IR scenario@device .
+.TP
+.B status
+Shows the latest job of this project, and exits 4 if files changed since.
+.TP
+.B logs \fIjob\fR
+Prints the full report of an earlier job.
+.TP
+.B capture \fIplace\fR [\fB\-\-seconds\fR \fIN\fR]
+Takes a picture, or a clip of 1 to 10 seconds, of a playtest someone else is
+running. It only watches.
+.TP
+.B cloud run \fIscenario\fR \fB\-\-version\fR \fIN\fR \fB\-\-allow\-cloud\fR [\fB\-\-wait\-secs\fR \fIN\fR]
+Tests server code of a saved version of a private test place on Roblox's
+servers. Use it only when the user asked for it.
+.TP
+.B probe \fIplace\fR [\fB\-\-wait\-secs\fR \fIN\fR] [\fB\-\-timeout\-secs\fR \fIN\fR]
+Shows what the Studio bridge offers. For debugging this tool.
+.SH OPTIONS
+.TP
+.B \-\-json
+Prints one JSON object on stdout. Progress goes to stderr. Works with every
+command.
+.SS verify and test
+.TP
+.B \-\-screenshots
+Saves a screenshot at every checkpoint.
+.TP
+.B \-\-video
+Also records the clips made with
+.BR t:video ,
+at 30 frames per second.
+.TP
+.BI \-\-device " name" \fR[,\fIname\fR...]
+Runs once on each simulated device. See
+.BR DEVICES .
+.TP
+.B \-\-visual
+Checks the layout rules under
+.BR [visual] .
+.TP
+.BI \-\-viewport " profile"
+Checks only this profile. Needs
+.BR \-\-visual .
+.TP
+.BI \-\-wait\-secs " N"
+How long to wait for other agents that use Studio. Default 120.
+.TP
+.B \-\-no\-open
+Does not open Studio or the place. The run is blocked when they are closed.
+.SS test only
+.TP
+.B \-\-simulate
+Checks the layout rules against the fixtures in the configuration, without
+Studio.
+.TP
+.BI \-\-from\-job " job"
+Checks the layout rules against an earlier
+.B \-\-visual
+job, without Studio.
+.SH OPENING STUDIO
+.BR verify ,
+.B test
+and
+.B verify\-sources
+open what is missing.
+.IP \(bu 2
+Studio is closed: it is started with
+.B flatpak run org.vinegarhq.Vinegar
+and the place is opened from its start page. This can take a minute or more.
+.IP \(bu 2
+Studio is on its start page: the place is opened there.
+.IP \(bu 2
+Studio has another place open: that window is left alone and a second Studio is
+started.
+.IP \(bu 2
+Studio closes while opening: it is started once more.
+.PP
+Studio is never closed by this command, and nothing is saved or published.
+The user must be signed in to Studio.
+The report has
+.B studio_opened
+with the value
+.I studio
+or
+.IR place .
+.SH CONFIGURATION
+.I rbx\-verify.toml
+in the project root. Paths are relative to it.
+.PP
+.nf
+inputs = ["src", "tests", "verification"]
+defaults = ["analyze"]
+timeout_secs = 120
+
+[checks.analyze]
+command = ["luau\-analyze", "src"]
+
+[studio]
+place_id = 123456789
+
+[studio.mappings]
+ReplicatedStorage = "src/ReplicatedStorage"
+ServerScriptService = "src/ServerScriptService"
+"StarterPlayer/StarterPlayerScripts" = "src/StarterPlayerScripts"
+
+[live]
+scenarios = ["startup", "shop"]
+isolated_startup = true
+timeout_secs = 90
+.fi
+.TP
+.B inputs
+Every file or folder that can change a result. An edit during a run ends it
+with exit code 4. Keep generated files out.
+.TP
+.B defaults\fR, \fBtimeout_secs
+The checks to run without a name, and the limit for each.
+.TP
+.BI [checks. name ]
+.B command
+is a program with its arguments. No shell is involved.
+.B timeout_secs
+is optional.
+.TP
+.B [studio]
+.B place_id
+is the published place.
+.B [studio.mappings]
+pairs Studio folders with project folders. Map whole folders:
+every script in a mapped Studio folder must exist on disk.
+.I Name.luau
+is a ModuleScript,
+.I Name.server.luau
+and
+.I Name.client.luau
+are Scripts,
+.I Name.local.luau
+is a LocalScript and
+.I init.*
+stands for its folder.
+.TP
+.B [live]
+.B scenarios
+names files in
+.IR verification/ .
+.B isolated_startup
+is the promise described in
+.BR "SAVED DATA" .
+.B timeout_secs
+limits each server or client function (default 90).
+.B settle_secs
+is the pause between playtests (default 8).
+.B ignore_errors
+lists plain text of known console errors.
+.B players
+sets the number of players a scenario needs. More than one is not supported yet.
+.TP
+.B [visual]\fR, \fB[cloud]
+Optional layout rules and Open Cloud checks. See
+.I docs/reference.md
+in the repository.
+.SH SAVED DATA
+Playtests run in the real place. The server must not load or save real player
+data, send analytics or charge anyone while one runs. Do this first, before any
+service loads data:
+.PP
+.nf
+local ok, args = pcall(function()
+    return game:GetService("StudioTestService"):GetTestArgs()
+end)
+if ok and type(args) == "table" and args.tag == "rbx\-verify/1" then
+    \-\- Use memory\-only versions of every service that saves or charges.
+    game:GetService("ServerScriptService")
+        :SetAttribute("RbxVerifyIsolated", args.id)
+end
+.fi
+.PP
+Set the attribute only once the replacement is real. The tool cannot check it,
+and a false claim can damage players' data. Without the attribute the playtest
+is ended before any scenario runs.
+.SH SCENARIOS
+A scenario is a file
+.I verification/name.luau
+that returns a table with a
+.B client
+function, a
+.B server
+function or both. The server function runs first.
+.PP
+.nf
+return {
+    client = function(t)
+        local gui = game:GetService("Players").LocalPlayer.PlayerGui
+        local open = t:await("shop button", function()
+            return gui:FindFirstChild("OpenShop", true)
+        end)
+        t:video("open\-shop", function()
+            t.fixture.click(open)
+            t:await("shop open", function()
+                return gui.Shop.Panel.Visible
+            end)
+            task.wait(1)
+        end, "Opening the shop")
+        t:expect("panel visible", gui.Shop.Panel.Visible, true)
+        t:checkpoint("shop\-open", "The open shop")
+    end,
+}
+.fi
+.TP
+.BI t:await( label ", " probe ", " seconds )
+Waits until the function returns something true, and returns it. Default 20
+seconds.
+.TP
+.BI t:expect( label ", " actual ", " expected )
+Compares and records. Every function needs at least one.
+.TP
+.BI t:checkpoint( name ", " caption )
+Takes a screenshot. Client only.
+.TP
+.BI t:video( name ", " action ", " caption )
+Records while the action runs, for up to 30 seconds. Client only.
+.TP
+.BI t:defer( function )
+Cleans up at the end, last one first.
+.TP
+.BI t.fixture.click( gui )
+Presses a control. It taps on phones and tablets.
+.TP
+.BI t.fixture.key( "Enum.KeyCode.E" )
+Presses a key. Not with a gamepad.
+.TP
+.BI t.fixture.tap( gui ", " seconds )\fR, " t.fixture.drag(" gui ", " Vector2 ", " seconds )
+Holds or moves a finger. Phones and tablets only.
+.TP
+.BI t.fixture.button( """ButtonA""" ", " seconds )\fR, " t.fixture.stick(" """left""" ", " """up""" ", " seconds )
+Gamepad input. Only with
+.B controller
+and
+.BR console .
+.TP
+.BR t.fixture.device ", " t.fixture.form
+Tell the scenario where it runs.
+.PP
+Look a control up right before using it, because games often rebuild a screen
+after opening it. Never write a loop that does not yield: it freezes Studio.
+Console errors during the playtest fail the scenario.
+.SH DEVICES
+.TP
+.BR phone ", " tablet
+Touch only, with the real size and notch. Add
+.B \-portrait
+to rotate:
+.BR phone\-portrait .
+.TP
+.B controller
+A desktop with a gamepad.
+.TP
+.B console
+An Xbox with a gamepad and no mouse.
+.TP
+.B desktop
+No simulation.
+.TP
+.I Studio device ID
+Such as
+.BR iphone_16_pro .
+A wrong name lists all of them.
+.PP
+Simulation covers size, notch and input. It does not show real speed.
+Studio's own device setting is put back afterwards.
+.SH EXIT STATUS
+.TP
+.B 0
+Passed.
+.TP
+.B 1
+Failed, or Studio's scripts differ from the disk.
+.TP
+.B 2
+Bad configuration or a missing tool. Read
+.BR error .
+.TP
+.B 3
+Blocked. Nothing was proven, for example because someone is playing.
+.TP
+.B 4
+Files changed during the run. Run it again.
+.TP
+.B 5
+Timeout.
+.TP
+.B 6
+Studio or the tool broke, or Studio could not be opened.
+.TP
+.B 130
+Cancelled.
+.SH JSON REPORT
+The useful fields of
+.B verify
+and
+.BR test :
+.TP
+.BR status ", " exit_code ", " error
+The verdict and what went wrong.
+.TP
+.B markdown
+Ready to paste into a reply.
+.B verify
+only.
+.TP
+.B job_id
+Finds the job again with
+.B logs
+and
+.BR screenshot .
+.TP
+.B checks
+One entry per scenario with
+.BR status ,
+.BR error ,
+.BR contexts " (the recorded assertions) and " cleanup .
+.TP
+.B artifacts
+Screenshots and videos. Use
+.B path
+when
+.B status
+is
+.IR available .
+.TP
+.B issues
+Scripts that differ between Studio and the disk.
+.TP
+.BR rerun ", " queue_ms ", " studio_opened
+How to repeat the job, the time in the queue, and whether Studio was opened.
+.SH ENVIRONMENT
+.TP
+.B RBX_VERIFY_CLOUD_KEY
+The key for
+.B cloud run
+when no
+.B key_file
+is set.
+.TP
+.BR XDG_STATE_HOME ", " XDG_RUNTIME_DIR
+Where reports and the shared queue are kept.
+.SH FILES
+.TP
+.I rbx\-verify.toml
+The project's configuration.
+.TP
+.I verification/*.luau
+Scenarios.
+.TP
+.I ~/.local/state/rbx\-verify/
+Private reports, screenshots and videos. Pictures and videos are removed after
+seven days or above 500 MiB. Do not upload or commit them.
+.TP
+.I ~/.agents/skills/rbx\-verify/SKILL.md
+The instructions for Codex. Claude reads them through
+.IR ~/.claude/skills .
+.SH NOTES
+Linux only, with Studio running in Vinegar.
+Scenarios have one player.
+The configuration runs commands with your permissions, so only use it in
+projects you trust.
+.SH SEE ALSO
+.UR https://github.com/PashaKopka/rbx\-verify
+.UE

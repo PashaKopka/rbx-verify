@@ -193,7 +193,13 @@ impl Plan {
     }
 }
 
-pub fn run(report: &mut Value, wait: u64, timeout: u64, error_code: &mut u8) -> Result<u8> {
+pub fn run(
+    report: &mut Value,
+    wait: u64,
+    timeout: u64,
+    open: bool,
+    error_code: &mut u8,
+) -> Result<u8> {
     let raw = fs::read_to_string(CONFIG)?;
     let config: Config = toml::from_str(&raw)?;
     let mut plan = config
@@ -224,14 +230,18 @@ pub fn run(report: &mut Value, wait: u64, timeout: u64, error_code: &mut u8) -> 
     let result = probe::inspect(
         plan.place,
         wait,
-        timeout,
+        timeout + if open { crate::open::BUDGET } else { 0 },
         report,
         |lease, deadline, cancel, report| {
             if stale()? {
                 return Ok(4);
             }
-            let mut bridge = probe::Bridge::open(lease, deadline, cancel)?;
-            plan.verify(&mut bridge, report)
+            let mut bridge = crate::open::bridge(lease, deadline, cancel, open, report)?;
+            bridge.limit(timeout);
+            match plan.verify(&mut bridge, report) {
+                Err(e) if e.to_string() == probe::TIMED_OUT => Ok(5),
+                result => result,
+            }
         },
     );
     let changed = matches!(result, Ok(4)) || stale()?;
@@ -243,6 +253,10 @@ pub fn run(report: &mut Value, wait: u64, timeout: u64, error_code: &mut u8) -> 
 }
 
 impl Settings {
+    pub fn folders(&self) -> impl Iterator<Item = &PathBuf> {
+        self.mappings.values()
+    }
+
     pub fn plan(self, inputs: Vec<PathBuf>) -> Result<Plan> {
         let place = self.place_id;
         ensure!(

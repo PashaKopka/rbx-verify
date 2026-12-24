@@ -4,7 +4,9 @@ import base64, json, os, re, struct, sys, time, zlib
 
 CASE = os.environ["CASE"]
 SLOT = os.path.join(os.environ["XDG_RUNTIME_DIR"], "fake-play")
-state = {"mode": "Edit", "id": None, "polls": 0, "starts": 0, "context": "", "asked": False, "dropped": 0, "lost": [], "device": "ipad_a16", "pad": False}
+OPENING = CASE in ("closed", "start_page", "other_place", "crash_open", "refused", "never")
+state = {"mode": "Edit", "id": None, "polls": 0, "starts": 0, "context": "", "asked": False, "dropped": 0, "lost": [], "device": "ipad_a16", "pad": False,
+         "open": not OPENING}
 
 
 def chunk(kind, body):
@@ -140,7 +142,21 @@ def execute(args):
     return result
 
 
+def running():
+    return open("pids").read().split() if os.path.exists("pids") else ["100"]
+
+
 def call(name, args):
+    if name == "open_place":
+        assert args == {"studio_id": "a", "place_id": 42} and not state["open"]
+        if CASE == "refused":
+            raise RuntimeError("You do not have access to this place")
+        if CASE == "crash_open" and len(running()) == 1 and running()[0] != "202":
+            open("pids", "w").close()
+            os._exit(1)
+        state["open"] = CASE != "never"
+        state["asked"] = True
+        return "Opened"
     if CASE == "dropout" and state["dropped"]:
         # Studio lost the bridge for a moment. The playtest goes on.
         if name == "list_roblox_studios":
@@ -148,10 +164,17 @@ def call(name, args):
             return json.dumps({"studios": []})
         raise RuntimeError("Studio is not connected")
     if name == "list_roblox_studios":
+        other = [{"id": "b", "placeId": 7, "mode": "Edit", "state": ""}] if CASE == "other_place" else []
+        if not state["open"]:
+            ready = len(running()) > len(other)
+            empty = [{"id": "a", "mode": "Unavailable", "name": "None", "state": ""}]
+            if state["asked"]:
+                empty = [{"id": "a", "mode": "Edit", "name": "Place1", "state": ""}]
+            return json.dumps({"studios": other + (empty if ready else [])})
         mode = "Play" if CASE == "manual" else state["mode"]
         models = "Edit" if mode == "Edit" else "Client, Server"
         lines = f"- Current Studio Mode: {mode}\n- Available DataModels: {models}"
-        return json.dumps({"studios": [{"id": "a", "placeId": 42, "mode": mode, "state": lines}]})
+        return json.dumps({"studios": other + [{"id": "a", "placeId": 42, "mode": mode, "state": lines}]})
     if name == "get_studio_state":
         return "- Current Studio Mode: " + state["mode"]
     if name == "execute_luau":

@@ -47,6 +47,9 @@ pub fn markdown(r: &Value) -> String {
     if let Some(ms) = r["queue_ms"].as_u64() {
         lines.push(format!("- Waited {:.1} s for Studio", ms as f64 / 1000.0));
     }
+    if r["studio_opened"].is_string() {
+        lines.push("- Opened Studio for this run and left it open".into());
+    }
     if r["stale"] == true {
         lines.push("- Inputs changed during the run, so this result is out of date".into());
     }

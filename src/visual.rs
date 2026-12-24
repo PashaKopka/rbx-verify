@@ -13,6 +13,7 @@ pub struct Options {
     /// Require visual coverage for selected scenarios
     #[arg(long)]
     pub visual: bool,
+    /// Judge only this profile from [visual.profiles]
     #[arg(long, requires = "visual")]
     viewport: Option<String>,
     /// Check only declared layout fixtures, without Studio

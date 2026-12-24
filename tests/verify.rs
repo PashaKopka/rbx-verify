@@ -60,6 +60,13 @@ required = ["Shop/Buy"]
         root.join("roblox-studio-mcp"),
     )
     .unwrap();
+    for tool in ["pgrep", "flatpak"] {
+        std::os::unix::fs::symlink(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/studio.sh"),
+            root.join(tool),
+        )
+        .unwrap();
+    }
     dir
 }
 

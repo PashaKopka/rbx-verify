@@ -52,6 +52,16 @@ pub struct Settings {
     ignore_errors: Vec<String>,
 }
 
+impl Settings {
+    pub fn names(&self) -> &[String] {
+        &self.scenarios
+    }
+
+    pub fn isolated(&self) -> bool {
+        self.isolated_startup
+    }
+}
+
 struct Scenario {
     observations: Value,
     /// The scenario, with the device it runs on.
@@ -68,15 +78,27 @@ pub fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
+/// What one `test` or `verify` command asked for.
+pub struct Request {
+    pub scenario: Option<String>,
+    pub devices: Vec<String>,
+    pub wait: u64,
+    /// Run local checks first and judge the requested evidence.
+    pub verify: bool,
+    /// Open Studio and the place when they are closed.
+    pub open: bool,
+}
+
 pub fn prepare(
     report: &mut Value,
-    selected: Option<String>,
+    request: &Request,
     options: &crate::visual::Options,
-    devices: &[String],
-    wait: u64,
-    verify: bool,
     error_code: &mut u8,
 ) -> Result<u8> {
+    let &Request {
+        wait, verify, open, ..
+    } = request;
+    let devices = &request.devices;
     let raw = fs::read_to_string(CONFIG).context("read rbx-verify.toml")?;
     let config: Config = toml::from_str(&raw)?;
     let local = if verify {
@@ -106,10 +128,10 @@ pub fn prepare(
     for name in settings.players.keys() {
         ensure!(names.contains(name), "players for unknown scenario {name}");
     }
-    let names = match selected {
+    let names = match &request.scenario {
         Some(name) => {
-            ensure!(names.contains(&name), "unknown scenario {name}");
-            vec![name]
+            ensure!(names.contains(name), "unknown scenario {name}");
+            vec![name.clone()]
         }
         None => names,
     };
@@ -257,7 +279,8 @@ pub fn prepare(
     *error_code = 6;
     let limit = settings.timeout_secs.unwrap_or(90);
     let settle = settings.settle_secs.unwrap_or(8);
-    let budget = scenarios.len() as u64 * (limit * 2 + START_SECS + CLEANUP_SECS + settle + 60);
+    let budget = scenarios.len() as u64 * (limit * 2 + START_SECS + CLEANUP_SECS + settle + 60)
+        + if open { crate::open::BUDGET } else { 0 };
     let place = plan.place;
     let outcome = probe::inspect(
         place,
@@ -270,7 +293,7 @@ pub fn prepare(
             }
             let mut runner = Runner {
                 snapshot: &mut snapshot,
-                bridge: Bridge::open(lease, deadline, cancel)?,
+                bridge: crate::open::bridge(lease, deadline, cancel, open, report)?,
                 plan: &plan,
                 settings: &settings,
                 studio: String::new(),

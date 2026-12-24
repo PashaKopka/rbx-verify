@@ -35,6 +35,13 @@ fn project(live: &str) -> tempfile::TempDir {
         root.join("roblox-studio-mcp"),
     )
     .unwrap();
+    for tool in ["pgrep", "flatpak"] {
+        std::os::unix::fs::symlink(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/studio.sh"),
+            root.join(tool),
+        )
+        .unwrap();
+    }
     dir
 }
 
@@ -400,4 +407,79 @@ require_emulator={}
         2,
     );
     assert!(bad.commands.is_empty());
+}
+
+fn opened(case: &str, pids: Option<&str>, args: &[&str], code: i32) -> (Value, usize) {
+    let dir = project(ONE);
+    let root = dir.path();
+    if let Some(pids) = pids {
+        fs::write(root.join("pids"), pids).unwrap();
+    }
+    let output = command(&dir, case, args).output().unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(code), "{case}: {report}");
+    let launches = fs::read_to_string(root.join("launches")).unwrap_or_default();
+    let calls = fs::read_to_string(root.join("calls")).unwrap_or_default();
+    assert!(!calls.contains("close_place") && !calls.contains("save_place"));
+    (report, launches.lines().count())
+}
+
+#[test]
+fn opens_studio_and_the_place_only_when_needed() {
+    let (report, launches) = opened("closed", Some(""), &[], 0);
+    assert_eq!(
+        (report["studio_opened"].as_str(), launches),
+        (Some("studio"), 1)
+    );
+    let (report, launches) = opened("start_page", None, &[], 0);
+    assert_eq!(
+        (report["studio_opened"].as_str(), launches),
+        (Some("place"), 0)
+    );
+    let (report, launches) = opened("ok", None, &[], 0);
+    assert_eq!((report["studio_opened"].as_str(), launches), (None, 0));
+}
+
+#[test]
+fn another_project_in_studio_is_left_open() {
+    let (report, launches) = opened("other_place", None, &[], 0);
+    assert_eq!(
+        (report["studio_opened"].as_str(), launches),
+        (Some("studio"), 1)
+    );
+}
+
+#[test]
+fn a_crash_while_opening_is_retried_once() {
+    let (report, launches) = opened("crash_open", Some(""), &[], 0);
+    assert_eq!(
+        (report["studio_opened"].as_str(), launches),
+        (Some("studio"), 2)
+    );
+}
+
+#[test]
+fn failing_to_open_names_the_reason() {
+    let (report, _) = opened("refused", None, &[], 6);
+    assert!(
+        report["checks"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("do not have access")
+    );
+    let (report, launches) = opened("no_launch", Some(""), &[], 6);
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("Open Roblox Studio")
+    );
+    assert_eq!(launches, 1);
+    // A place that never shows up must not start one Studio after another.
+    let (report, launches) = opened("never", None, &[], 6);
+    let error = report["checks"][0]["error"].as_str().unwrap();
+    assert!(error.contains("did not finish opening"), "{error}");
+    assert_eq!(launches, 0);
+    let (_, launches) = opened("start_page", None, &["--no-open"], 3);
+    assert_eq!(launches, 0);
 }

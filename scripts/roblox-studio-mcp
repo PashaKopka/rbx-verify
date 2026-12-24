@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Runs Roblox Studio's built-in MCP bridge (StudioMCP.exe) inside the running
+# Vinegar flatpak, sharing Studio's wineserver. MCP stdio passes straight through.
+set -euo pipefail
+V="$HOME/.var/app/org.vinegarhq.Vinegar/data/vinegar"
+exe=$(ls -d "$V"/versions/version-*/StudioMCP.exe 2>/dev/null | tail -n1)
+[ -n "$exe" ] || { echo "StudioMCP.exe not found; start Roblox Studio in Vinegar first" >&2; exit 1; }
+instance=$(flatpak ps --columns=instance,application 2>/dev/null | awk '$2=="org.vinegarhq.Vinegar"{print $1; exit}')
+env_args=(env WINEPREFIX="$V/prefixes/studio" WINEDEBUG=-all WINEDLLOVERRIDES="winemenubuilder.exe=")
+if [ -n "$instance" ]; then
+  exec flatpak enter "$instance" "${env_args[@]}" "$V/kombucha/bin/wine" "$exe" "$@" 2>/dev/null
+fi
+exec flatpak run --command="$V/kombucha/bin/wine" --env=WINEPREFIX="$V/prefixes/studio" --env=WINEDEBUG=-all org.vinegarhq.Vinegar "$exe" "$@" 2>/dev/null

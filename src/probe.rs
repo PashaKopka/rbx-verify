@@ -16,6 +16,7 @@ use std::{
 
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const PROTOCOL: &str = "2025-06-18";
+pub(crate) const TIMED_OUT: &str = "inspection timed out";
 /// A reply lost with a dropped Studio connection never arrives.
 pub(crate) const NO_REPLY: &str = "Studio did not answer";
 
@@ -27,9 +28,13 @@ pub(crate) struct Bridge {
     cancel: Arc<AtomicBool>,
     id: u64,
     target: Option<Value>,
+    /// The answer to the handshake, which a bridge gets only once.
+    init: Option<Value>,
     cleaning: bool,
     /// Longest wait for one reply, for callers that can safely ask again.
     pub(crate) patience: Option<Duration>,
+    /// Whether Studio and the place may be opened when they are not.
+    pub(crate) may_open: bool,
 }
 
 impl Drop for Bridge {
@@ -40,34 +45,49 @@ impl Drop for Bridge {
     }
 }
 
+/// Start the bridge program and read its replies in the background.
+fn connect() -> Result<(Child, Receiver<Value>)> {
+    let mut child = Command::new("roblox-studio-mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let stdout = child.stdout.take().unwrap();
+    let (tx, replies) = mpsc::sync_channel(2);
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            let limit = 32 * 1024 * 1024;
+            if !matches!(reader.by_ref().take(limit).read_line(&mut line),Ok(n) if n>0 && n<limit as usize)
+            {
+                break;
+            }
+
+            let Ok(msg) = serde_json::from_str(&line) else {
+                break;
+            };
+            if tx.send(msg).is_err() {
+                break;
+            }
+        }
+    });
+    // A bridge which stops consuming requests must not pin the lease.
+    let fd = child.stdin.as_ref().unwrap().as_raw_fd();
+    // SAFETY: the live child stdin owns this newly created pipe.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+        let error = std::io::Error::last_os_error();
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error.into());
+    }
+    Ok((child, replies))
+}
+
 impl Bridge {
     pub fn open(lease: StudioLease, deadline: Instant, cancel: Arc<AtomicBool>) -> Result<Self> {
-        let mut child = Command::new("roblox-studio-mcp")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let stdout = child.stdout.take().unwrap();
-        let (tx, replies) = mpsc::sync_channel(2);
-        std::thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            loop {
-                let mut line = String::new();
-                let limit = 32 * 1024 * 1024;
-                if !matches!(reader.by_ref().take(limit).read_line(&mut line),Ok(n) if n>0 && n<limit as usize)
-                {
-                    break;
-                }
-
-                let Ok(msg) = serde_json::from_str(&line) else {
-                    break;
-                };
-                if tx.send(msg).is_err() {
-                    break;
-                }
-            }
-        });
-        let bridge = Self {
+        let (child, replies) = connect()?;
+        Ok(Self {
             _lease: lease,
             child,
             replies,
@@ -75,16 +95,21 @@ impl Bridge {
             cancel,
             id: 0,
             target: None,
+            init: None,
             cleaning: false,
             patience: None,
-        };
-        // A bridge which stops consuming requests must not pin the lease.
-        let fd = bridge.child.stdin.as_ref().unwrap().as_raw_fd();
-        // SAFETY: the live child stdin owns this newly created pipe.
-        if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        Ok(bridge)
+            may_open: false,
+        })
+    }
+
+    /// Replace the bridge program after Studio was restarted.
+    pub(crate) fn reconnect(&mut self) -> Result<()> {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        (self.child, self.replies) = connect()?;
+        self.init = None;
+        initialize(self)?;
+        Ok(())
     }
 
     /// Bound the next phase of a longer live job.
@@ -117,7 +142,7 @@ impl Bridge {
         }
         self.deadline
             .checked_duration_since(Instant::now())
-            .ok_or_else(|| "inspection timed out".into())
+            .ok_or_else(|| TIMED_OUT.into())
     }
 
     fn send(&mut self, msg: Value) -> Result<()> {
@@ -186,6 +211,9 @@ impl Bridge {
 }
 
 pub(crate) fn initialize(bridge: &mut Bridge) -> Result<Value> {
+    if let Some(init) = &bridge.init {
+        return Ok(init.clone());
+    }
     let init = bridge.request(
         "initialize",
         json!({"protocolVersion":PROTOCOL,"capabilities":{},
@@ -195,6 +223,7 @@ pub(crate) fn initialize(bridge: &mut Bridge) -> Result<Value> {
         return Err("unexpected protocol".into());
     }
     bridge.send(json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}))?;
+    bridge.init = Some(init.clone());
     Ok(init)
 }
 fn probe(place: u64, bridge: &mut Bridge) -> Result<Value> {
@@ -250,14 +279,19 @@ fn confirm(place: u64, bridge: &mut Bridge, report: &mut Value) -> Result<()> {
     let list: Value = serde_json::from_str(&bridge.inspect(None)?)?;
     let studios = list["studios"].as_array().ok_or("invalid Studio list")?;
     report["studio_count"] = json!(studios.len());
-    let [studio] = studios.as_slice() else {
-        report["target"] = json!("closed or ambiguous");
-        return Ok(());
+    // Other Studios may have other projects open. Every call names its Studio.
+    let mut matching = studios.iter().filter(|s| s["placeId"] == place);
+    let studio = match (matching.next(), matching.next()) {
+        (Some(studio), None) => studio,
+        (None, _) if studios.len() == 1 => {
+            report["target"] = json!("wrong or unpublished place");
+            return Ok(());
+        }
+        _ => {
+            report["target"] = json!("closed or ambiguous");
+            return Ok(());
+        }
     };
-    if studio["placeId"] != place {
-        report["target"] = json!("wrong or unpublished place");
-        return Ok(());
-    }
     let id = studio["id"]
         .as_str()
         .filter(|s| !s.trim().is_empty())
@@ -277,7 +311,12 @@ fn confirm(place: u64, bridge: &mut Bridge, report: &mut Value) -> Result<()> {
     if state
         .lines()
         .any(|line| line.trim() == "- Current Studio Mode: Edit")
-        && again["studios"].as_array().is_some_and(|items| matches!(items.as_slice(), [current] if current["id"] == id && current["placeId"] == place && current["mode"] == "Edit"))
+        && again["studios"].as_array().is_some_and(|items| {
+            let mut same = items.iter().filter(|s| s["placeId"] == place);
+            same.next()
+                .is_some_and(|s| s["id"] == id && s["mode"] == "Edit")
+                && same.next().is_none()
+        })
     {
         report["identity"] = json!("supported");
         report["target"] = json!("stable Edit snapshot");
@@ -321,6 +360,16 @@ impl Bridge {
             }
             confirm(place, self, &mut details)?;
         }
+        // Open the place once, before anything else of this job touched Studio.
+        if self.may_open && self.target.is_none() && details["studio_id"].is_null() {
+            let left = self.deadline;
+            self.limit(crate::open::BUDGET);
+            crate::open::place(place, self, report)?;
+            let taken = Duration::from_secs(crate::open::BUDGET).saturating_sub(self.remaining()?);
+            self.deadline = left + taken;
+            confirm(place, self, &mut details)?;
+        }
+        self.may_open = false;
         for key in ["studio_id", "mode", "target", "identity", "studio_count"] {
             report[key] = details[key].clone();
         }

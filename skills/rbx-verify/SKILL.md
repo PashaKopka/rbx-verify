@@ -10,18 +10,27 @@ result. Do not ask the user to playtest for you.
 
 ## Find the command
 
-Use `rbx-verify` from PATH. If it is missing, use
-`~/coding/rbx-verify/target/release/rbx-verify`, and build it there with
-`cargo build --release --locked` if needed. Run it from the project root.
+Run `rbx-verify` from the project root. If it is not installed, look for a clone
+of https://github.com/PashaKopka/rbx-verify on this computer, such as
+`~/coding/rbx-verify`, or clone it there, and run its `install.sh`.
+
+- `rbx-verify doctor` lists what this computer and project still need.
+- `rbx-verify help verify` explains the options of a command.
+- `man rbx-verify` is the full manual, with the configuration, all scenario
+  functions, exit codes and the JSON report.
 
 ## What must be running
 
-- Roblox Studio must be open with the project's place, in Edit mode.
-- Nobody should press Play. The tool starts its own playtest and ends it.
-- If Studio is closed or on its start page, ask the user to open the place.
+Nothing. The tool opens Studio and the place when they are closed, starts its own
+playtest and ends it. Nobody should press Play.
+
+- Opening can take a few minutes. If it fails, `error` says what the user must
+  do, such as signing in to Studio.
+- Studio stays open afterwards. Leave it open, and never close it yourself.
+- A Studio with another project open is left alone. A second one is started.
 - If the run is blocked because someone is playing, leave that playtest alone.
   Tell the user and try again later. Never stop it.
-- With no Studio, `rbx-verify check` still runs the local checks. Say clearly
+- If Studio cannot be opened, `rbx-verify check` still runs the local checks. Say clearly
   that the change was not tested in the game.
 
 ## After every change
@@ -61,7 +70,7 @@ by all agents. Never run around the queue with your own Studio playtest.
 | 3 | Blocked, nothing proven | Report the reason. Not a pass |
 | 4 | Files changed during the run | Rerun |
 | 5 | Timeout | Check the failure screenshot |
-| 6 | Studio or the tool broke | Rerun once, then report |
+| 6 | Studio or the tool broke, or Studio did not open | Rerun once, then report |
 
 ## Phones, tablets and controllers
 
@@ -122,9 +131,10 @@ Test what the player should experience, not that the code ran. Add the name to
 
 ## Set up a project
 
-Do this when `rbx-verify.toml` is missing or lacks a section you need.
+Do this when `rbx-verify doctor` reports something missing for the project.
 
-1. Create the file in the project root. Use the real folders, the real place ID
+1. Run `rbx-verify init --place ID` in the project root. If you do not know the
+   place ID, ask the user. Then complete the file. Use the real folders, the real place ID
    and checks the project already has.
 
    ```toml
@@ -166,14 +176,16 @@ Do this when `rbx-verify.toml` is missing or lacks a section you need.
    check it, and a false claim can damage players' data. Cover it with a test.
 3. Write `verification/startup.luau` that waits for the first screen, checks it
    and takes a screenshot.
-4. Run `rbx-verify check`, `rbx-verify verify-sources`, then
+4. Run `rbx-verify doctor`, `rbx-verify check`, `rbx-verify verify-sources`, then
    `rbx-verify verify startup --screenshots --json`.
 5. Add a short "Live verification" section to the project's `AGENTS.md` that
-   names this skill and the scenarios. Claude reads `CLAUDE.md`, so make sure
+   names the scenarios and says to run `rbx-verify verify` after every change and
+   to show the user the screenshot or video. Claude reads `CLAUDE.md`, so make sure
    that file includes or links to `AGENTS.md`.
 
-Layout rules, pixel baselines and Open Cloud checks are optional. The README in
-`~/coding/rbx-verify` explains them.
+Layout rules, pixel baselines and Open Cloud checks are optional. They are
+explained in
+[docs/reference.md](https://github.com/PashaKopka/rbx-verify/blob/main/docs/reference.md).
 
 ## Limits
 

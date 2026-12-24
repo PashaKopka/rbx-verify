@@ -129,6 +129,50 @@ fn cleanup() {
     }
 }
 #[test]
+fn init_maps_service_folders_and_doctor_lists_what_is_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    for folder in ["src/ReplicatedStorage", "src/StarterPlayerScripts", "tests"] {
+        fs::create_dir_all(p.join(folder)).unwrap();
+    }
+    report(cli(p).args(["init", "--place", "42"]).output().unwrap(), 0);
+    let config = fs::read_to_string(p.join("rbx-verify.toml")).unwrap();
+    for line in [
+        "inputs = [\"src\", \"tests\"]",
+        "command = [\"luau-analyze\", \"src\"]",
+        "place_id = 42",
+        "\"ReplicatedStorage\" = \"src/ReplicatedStorage\"",
+        "\"StarterPlayer/StarterPlayerScripts\" = \"src/StarterPlayerScripts\"",
+        "# isolated_startup = true",
+    ] {
+        assert!(config.lines().any(|l| l == line), "{line} in {config}");
+    }
+    let state = |r: &Value, name: &str| {
+        let items = r["project"].as_array().unwrap();
+        let item = items.iter().find(|i| i["name"] == name).unwrap();
+        item["status"].as_str().unwrap().to_owned()
+    };
+    let r = report(cli(p).arg("doctor").output().unwrap(), 2);
+    assert_eq!(state(&r, "[studio]"), "ok");
+    assert_eq!(state(&r, "[live]"), "missing");
+
+    let live = "[live]\nscenarios = [\"startup\"]\nisolated_startup = true\n";
+    fs::write(p.join("rbx-verify.toml"), config + live).unwrap();
+    let r = report(cli(p).arg("doctor").output().unwrap(), 2);
+    assert_eq!(state(&r, "verification/startup.luau"), "missing");
+    // The promise alone is not enough without code that keeps it.
+    assert_eq!(state(&r, "saved data is protected"), "missing");
+    let script = "script:SetAttribute(\"RbxVerifyIsolated\", id)";
+    fs::write(p.join("src/ReplicatedStorage/Start.luau"), script).unwrap();
+    fs::create_dir(p.join("verification")).unwrap();
+    fs::write(p.join("verification/startup.luau"), "return {}").unwrap();
+    // The exit code now depends on the tools of this computer.
+    let out = cli(p).arg("doctor").output().unwrap();
+    let r = report(out.clone(), out.status.code().unwrap());
+    assert_eq!(state(&r, "saved data is protected"), "ok");
+    assert_eq!(state(&r, "instructions for agents"), "optional");
+}
+#[test]
 fn init_preserves_config() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path();

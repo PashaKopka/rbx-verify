@@ -4,10 +4,12 @@ mod device;
 mod fingerprint;
 mod live;
 mod media;
+mod open;
 mod probe;
 mod report;
 mod runner;
 mod screen;
+mod setup;
 mod sources;
 mod studio;
 mod summary;
@@ -28,10 +30,37 @@ use std::{
 };
 
 const CONFIG: &str = "rbx-verify.toml";
+const ABOUT: &str = "Test Roblox changes in a real Studio playtest";
+const LONG_ABOUT: &str = "\
+Test Roblox changes in a real Studio playtest and keep screenshots and videos as
+proof. Made for coding agents.
+
+Run it from the root of a Roblox project that has an rbx-verify.toml. Studio and
+the place are opened when they are closed. The command starts its own playtest
+and ends it. A playtest started by a person is never touched.";
+const AFTER: &str = "\
+Start with `rbx-verify doctor`. Use `rbx-verify help COMMAND` for details and
+`man rbx-verify` for the full manual.";
+const AFTER_LONG: &str = "\
+Examples:
+  rbx-verify doctor                                   What is still missing here?
+  rbx-verify init --place 123456789                   Set a project up
+  rbx-verify verify shop --screenshots --json         Check a change
+  rbx-verify verify shop --video --device phone,tablet --json
+  rbx-verify verify-sources                           Is Studio in sync with disk?
+  rbx-verify screenshot JOB_ID shop-open              Find a picture again
+
+Exit codes:
+  0 passed    1 failed   2 bad setup         3 blocked, nothing proven
+  4 stale     5 timeout  6 Studio or tool    130 cancelled
+
+`man rbx-verify` explains the configuration, how to write scenarios, devices and
+the JSON report.";
 
 #[derive(Parser)]
-#[command(version, about = "Run trusted local project checks")]
+#[command(version, about = ABOUT, long_about = LONG_ABOUT, after_help = AFTER, after_long_help = AFTER_LONG)]
 struct Cli {
+    /// Print one JSON object on stdout. Progress goes to stderr
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -39,12 +68,35 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
-    /// Create a starter configuration without overwriting existing files
-    Init,
-    /// Run named checks or the configured defaults
-    Check { names: Vec<String> },
-    /// Verify an edit end to end: local checks, Studio sources, owned Play, evidence
+    /// Check what this computer and this project still need
+    ///
+    /// Lists every tool and every part of the project setup with the way to fix
+    /// what is missing. It never contacts Studio. Exit 0 means nothing required
+    /// is missing, 2 that something is.
+    Doctor,
+    /// Create a starter rbx-verify.toml without overwriting an existing one
+    ///
+    /// Folders named after Roblox services are mapped automatically. Check the
+    /// result and follow the comments in the file.
+    Init {
+        /// The published place ID, from the game's URL or Studio's game settings
+        #[arg(long, value_name = "ID", value_parser = clap::value_parser!(u64).range(1..))]
+        place: Option<u64>,
+    },
+    /// Run local checks only. Never contacts Studio
+    ///
+    /// Runs the commands under [checks], such as an analyzer or unit tests.
+    Check {
+        /// Names from [checks]. The defaults run without any
+        names: Vec<String>,
+    },
+    /// Check a change completely: local checks, then a playtest with evidence
+    ///
+    /// The command to run after every change. It runs the local checks, opens
+    /// Studio if needed, compares Studio's scripts with the disk, plays the
+    /// scenarios and returns Markdown to paste into the reply.
     Verify {
+        /// A name from [live] scenarios. All of them run without one
         scenario: Option<String>,
         /// Capture named checkpoints. Missing ones block the verdict
         #[arg(long)]
@@ -55,6 +107,7 @@ enum Action {
         /// Check declared visual rules against the observed layout
         #[arg(long)]
         visual: bool,
+        /// Judge only this profile from [visual.profiles]
         #[arg(long, requires = "visual")]
         viewport: Option<String>,
         /// Run on simulated devices: phone, tablet, console, controller, desktop or a Studio device ID
@@ -63,15 +116,23 @@ enum Action {
         /// Maximum time waiting for shared Studio access
         #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
         wait_secs: u64,
+        /// Do not open Studio or the place when they are closed
+        #[arg(long)]
+        no_open: bool,
     },
-    /// Run live scenarios in a playtest started and ended by this command
+    /// Play scenarios without the local checks
+    ///
+    /// Like verify, but it needs no [checks] and missing pictures do not block
+    /// the result.
     Test {
+        /// A name from [live] scenarios. All of them run without one
         scenario: Option<String>,
         #[command(flatten)]
         visual: visual::Options,
         /// Run on simulated devices: phone, tablet, console, controller, desktop or a Studio device ID
         #[arg(long, value_delimiter = ',')]
         device: Vec<String>,
+        /// Save a screenshot at every checkpoint
         #[arg(long)]
         screenshots: bool,
         /// Request a short clip with checkpoint screenshots as fallback
@@ -80,41 +141,61 @@ enum Action {
         /// Maximum time waiting for shared Studio access
         #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
         wait_secs: u64,
+        /// Do not open Studio or the place when they are closed
+        #[arg(long)]
+        no_open: bool,
     },
-    /// Record the visible Client of an existing playtest without controlling Play
+    /// Take a picture of a playtest someone else is running
+    ///
+    /// It only watches. It never sends input and never starts or stops Play.
     Capture {
+        /// The published place ID
         place: u64,
         /// Also encode a silent gameplay clip
         #[arg(long, value_parser=clap::value_parser!(u64).range(1..=10))]
         seconds: Option<u64>,
     },
-    /// Show retained checkpoint evidence without contacting Studio
+    /// Find a screenshot or video of an earlier job
     Screenshot {
+        /// The job_id from the report
         id: String,
+        /// The name given to t:checkpoint or t:video
         checkpoint: String,
+        /// Needed when several scenarios used the name, for example shop@phone
         #[arg(long)]
         scenario: Option<String>,
+        /// Look for a video instead of a screenshot
         #[arg(long)]
         video: bool,
     },
-    /// Show the latest completed job for this directory
+    /// Show the latest job of this project and whether it is still current
     Status,
-    /// Read a retained job report
-    Logs { id: String },
-    /// Compare mapped disk scripts with the existing Studio in Edit mode
+    /// Show the full report of an earlier job
+    Logs {
+        /// The job_id from the report
+        id: String,
+    },
+    /// Compare Studio's scripts with the files on disk
+    ///
+    /// Reads only. It lists every difference and never syncs or saves.
     VerifySources {
         #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
         wait_secs: u64,
+        /// Do not open Studio or the place when they are closed
+        #[arg(long)]
+        no_open: bool,
+        /// Time for the comparison itself
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
         timeout_secs: u64,
     },
-    /// Optional server checks in a private test experience. Never automatic
+    /// Test server code on Roblox's servers. Only when the user asked for it
     Cloud {
         #[command(subcommand)]
         action: CloudAction,
     },
-    /// Explicit read-only Studio diagnostic
+    /// Show what the Studio bridge offers, for debugging this tool
     Probe {
+        /// The published place ID
         place: u64,
         /// Maximum time waiting for shared Studio access
         #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
@@ -128,6 +209,7 @@ enum Action {
 enum CloudAction {
     /// Run one scenario against an already saved place version
     Run {
+        /// A file name in verification/ without .luau
         scenario: String,
         /// Exact place version to test. The latest version is never assumed
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
@@ -301,10 +383,14 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
     let mut verification = None;
     let mut cloud_request = None;
     let names = match action {
-        Some(Action::Init) => {
-            fs::File::create_new(CONFIG)?.write_all(b"inputs = [\"src\"]\ntimeout_secs = 120\ndefaults = [\"analyze\"]\n\n[checks.analyze]\ncommand = [\"luau-analyze\", \"src\"]\n")?;
+        Some(Action::Init { place }) => {
+            let text = setup::template(Path::new("."), place);
+            fs::File::create_new(CONFIG)
+                .with_context(|| format!("create {CONFIG}"))?
+                .write_all(text.as_bytes())?;
             return Ok((0, json!({"version":1,"status":"initialized","path":CONFIG})));
         }
+        Some(Action::Doctor) => return Ok(setup::doctor()),
         Some(Action::Logs { id }) => {
             return Ok((0, report::read(&report::private_dir(false)?, Some(&id))?));
         }
@@ -326,8 +412,9 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
         Some(Action::VerifySources {
             wait_secs,
             timeout_secs,
+            no_open,
         }) => {
-            verification = Some((wait_secs, timeout_secs));
+            verification = Some((wait_secs, timeout_secs, !no_open));
             vec![]
         }
         Some(Action::Cloud {
@@ -372,16 +459,16 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
             visual,
             device,
             wait_secs,
+            no_open,
         }) => {
-            live_test = Some((
+            let request = live::Request {
                 scenario,
-                screenshots,
-                video,
-                visual,
-                device,
-                wait_secs,
-                false,
-            ));
+                devices: device,
+                wait: wait_secs,
+                verify: false,
+                open: !no_open,
+            };
+            live_test = Some((request, screenshots, video, visual));
             vec![]
         }
         Some(Action::Verify {
@@ -392,17 +479,17 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
             viewport,
             device,
             wait_secs,
+            no_open,
         }) => {
             let options = visual::Options::request(visual, viewport);
-            live_test = Some((
+            let request = live::Request {
                 scenario,
-                screenshots,
-                video,
-                options,
-                device,
-                wait_secs,
-                true,
-            ));
+                devices: device,
+                wait: wait_secs,
+                verify: true,
+                open: !no_open,
+            };
+            live_test = Some((request, screenshots, video, options));
             vec![]
         }
         Some(Action::Check { names }) => names,
@@ -435,14 +522,14 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
         ]);
         report["evidence"] = json!("none");
         cloud::run(&mut report, &request, &mut error_code)
-    } else if let Some((scenario, screenshots, video, visual, devices, wait, verify)) = live_test {
-        report["rerun"] = json!(["rbx-verify", if verify { "verify" } else { "test" }]);
-        if let Some(name) = &scenario {
+    } else if let Some((request, screenshots, video, visual)) = live_test {
+        report["rerun"] = json!(["rbx-verify", if request.verify { "verify" } else { "test" }]);
+        if let Some(name) = &request.scenario {
             report["rerun"].as_array_mut().unwrap().push(json!(name));
         }
-        if !devices.is_empty() {
+        if !request.devices.is_empty() {
             let args = report["rerun"].as_array_mut().unwrap();
-            args.extend([json!("--device"), json!(devices.join(","))]);
+            args.extend([json!("--device"), json!(request.devices.join(","))]);
         }
         report["evidence"] = json!("none");
         if visual.visual {
@@ -451,16 +538,8 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
         if screenshots || video || visual.live() {
             media::request(&mut report, screenshots || visual.live(), video);
         }
-        live::prepare(
-            &mut report,
-            scenario,
-            &visual,
-            &devices,
-            wait,
-            verify,
-            &mut error_code,
-        )
-    } else if let Some((wait, timeout)) = verification {
+        live::prepare(&mut report, &request, &visual, &mut error_code)
+    } else if let Some((wait, timeout, open)) = verification {
         report["rerun"] = json!([
             "rbx-verify",
             "verify-sources",
@@ -470,7 +549,7 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
             timeout.to_string()
         ]);
         report["evidence"] = json!("studio_edit");
-        sources::run(&mut report, wait, timeout, &mut error_code)
+        sources::run(&mut report, wait, timeout, open, &mut error_code)
     } else {
         check(&mut report, names, &mut error_code)
     };
@@ -519,6 +598,8 @@ fn main() -> ExitCode {
     });
     if cli.json {
         println!("{r}")
+    } else if r["computer"].is_array() {
+        setup::print(&r);
     } else if r["rerun"][1] == "verify" && r["markdown"].is_string() {
         println!("{}", r["markdown"].as_str().unwrap());
     } else {
@@ -590,4 +671,33 @@ fn main() -> ExitCode {
         }
     }
     code.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    fn missing(cmd: &clap::Command, manual: &str, out: &mut Vec<String>) {
+        for arg in cmd.get_arguments().filter_map(|a| a.get_long()) {
+            if !matches!(arg, "help" | "version") && !manual.contains(&format!("--{arg}")) {
+                out.push(format!("{} --{arg}", cmd.get_name()));
+            }
+        }
+        for sub in cmd.get_subcommands() {
+            if !manual.contains(&format!("\n.B {}", sub.get_name())) && sub.get_name() != "run" {
+                out.push(sub.get_name().to_owned());
+            }
+            missing(sub, manual, out);
+        }
+    }
+
+    #[test]
+    fn the_manual_covers_every_command_and_option() {
+        Cli::command().debug_assert();
+        let manual = include_str!("../man/rbx-verify.1").replace("\\-", "-");
+        let mut out = vec![];
+        missing(&Cli::command(), &manual, &mut out);
+        assert!(out.is_empty(), "missing in man/rbx-verify.1: {out:?}");
+    }
 }
