@@ -8,6 +8,7 @@ mod media;
 mod open;
 mod probe;
 mod report;
+mod restart;
 mod runner;
 mod screen;
 mod setup;
@@ -50,6 +51,7 @@ Examples:
   rbx-verify verify shop --video --device phone,tablet --json
   rbx-verify verify-sources                           Is Studio in sync with disk?
   rbx-verify screenshot JOB_ID shop-open              Find a picture again
+  rbx-verify restart --json                           Replace a frozen Studio
 
 Exit codes:
   0 passed    1 failed   2 bad setup         3 blocked, nothing proven
@@ -188,6 +190,19 @@ enum Action {
         /// Time for the comparison itself
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
         timeout_secs: u64,
+    },
+    /// Close a frozen or black Studio and open the place again
+    ///
+    /// Waits until no other agent uses Studio. It closes only the Studio that has
+    /// this project's place open, and only if that Studio is frozen. Unsaved
+    /// changes in a place without Team Create are lost.
+    Restart {
+        /// Also close a Studio that still runs, such as one with a black picture. Never during a playtest
+        #[arg(long)]
+        force: bool,
+        /// Maximum time waiting for shared Studio access
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
+        wait_secs: u64,
     },
     /// Test server code on Roblox's servers. Only when the user asked for it
     Cloud {
@@ -383,6 +398,7 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
     let mut live_test = None;
     let mut verification = None;
     let mut cloud_request = None;
+    let mut restart_request = None;
     let names = match action {
         Some(Action::Init { place }) => {
             let text = setup::template(Path::new("."), place);
@@ -416,6 +432,10 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
             no_open,
         }) => {
             verification = Some((wait_secs, timeout_secs, !no_open));
+            vec![]
+        }
+        Some(Action::Restart { force, wait_secs }) => {
+            restart_request = Some((wait_secs, force));
             vec![]
         }
         Some(Action::Cloud {
@@ -511,6 +531,11 @@ fn execute(action: Option<Action>) -> Result<(u8, Value)> {
     let result = if let Some((place, seconds)) = capture_request {
         error_code = 6;
         capture::run(&mut report, place, seconds)
+    } else if let Some((wait, force)) = restart_request {
+        // A forced restart is a decision for one moment, so it is not repeated.
+        report["rerun"] = json!(["rbx-verify", "restart"]);
+        report["evidence"] = json!("none");
+        restart::run(&mut report, wait, force, &mut error_code)
     } else if let Some(request) = cloud_request {
         // The printed rerun leaves out --allow-cloud, which is granted per run.
         report["rerun"] = json!([

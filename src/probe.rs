@@ -17,6 +17,8 @@ use std::{
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const PROTOCOL: &str = "2025-06-18";
 pub(crate) const TIMED_OUT: &str = "inspection timed out";
+const NOT_ANSWERING: &str =
+    "Studio is not answering. If it stays like this, run rbx-verify restart.";
 /// A reply lost with a dropped Studio connection never arrives.
 pub(crate) const NO_REPLY: &str = "Studio did not answer";
 
@@ -102,12 +104,17 @@ impl Bridge {
         })
     }
 
-    /// Replace the bridge program after Studio was restarted.
-    pub(crate) fn reconnect(&mut self) -> Result<()> {
+    /// End the bridge program and keep the lease.
+    pub(crate) fn hang_up(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        (self.child, self.replies) = connect()?;
         self.init = None;
+    }
+
+    /// Replace the bridge program after Studio was restarted.
+    pub(crate) fn reconnect(&mut self) -> Result<()> {
+        self.hang_up();
+        (self.child, self.replies) = connect()?;
         initialize(self)?;
         Ok(())
     }
@@ -150,7 +157,8 @@ impl Bridge {
         let mut bytes = line.as_bytes();
         while !bytes.is_empty() {
             let remaining = self.remaining()?;
-            match self.child.stdin.as_mut().unwrap().write(bytes) {
+            let pipe = self.child.stdin.as_mut().ok_or("the bridge has ended")?;
+            match pipe.write(bytes) {
                 Ok(0) => return Err("bridge pipe closed".into()),
                 Ok(n) => bytes = &bytes[n..],
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -201,7 +209,7 @@ impl Bridge {
         };
         let reply = self.request("tools/call", params)?;
         if reply.get("isError").is_some_and(|v| v != false) {
-            return Err("Studio inspection failed".into());
+            return Err(NOT_ANSWERING.into());
         }
         Ok(reply["content"][0]["text"]
             .as_str()
@@ -274,6 +282,8 @@ fn confirm(place: u64, bridge: &mut Bridge, report: &mut Value) -> Result<()> {
     report["identity"] = json!("inconclusive");
     if report["inputs"].get("list_roblox_studios").is_none() {
         report["identity"] = json!("unsupported");
+        // The bridge offers nothing while Studio is frozen.
+        report["target"] = json!(NOT_ANSWERING);
         return Ok(());
     }
     let list: Value = serde_json::from_str(&bridge.inspect(None)?)?;

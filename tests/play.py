@@ -4,7 +4,7 @@ import base64, json, os, re, struct, sys, time, zlib
 
 CASE = os.environ["CASE"]
 SLOT = os.path.join(os.environ["XDG_RUNTIME_DIR"], "fake-play")
-OPENING = CASE in ("closed", "start_page", "other_place", "crash_open", "refused", "never")
+OPENING = CASE in ("closed", "start_page", "other_place", "crash_open", "refused", "never", "frozen")
 state = {"mode": "Edit", "id": None, "polls": 0, "starts": 0, "context": "", "asked": False, "dropped": 0, "lost": [], "device": "ipad_a16", "pad": False,
          "open": not OPENING}
 
@@ -146,7 +146,19 @@ def running():
     return open("pids").read().split() if os.path.exists("pids") else ["100"]
 
 
+def frozen():
+    """A frozen Studio is alive, but the bridge cannot reach it."""
+    if CASE != "frozen":
+        return False
+    try:
+        return "State:\tZ" not in open(f"/proc/{open('real').read()}/status").read()
+    except FileNotFoundError:
+        return False
+
+
 def call(name, args):
+    if frozen():
+        raise RuntimeError("No Studio is connected")
     if name == "open_place":
         assert args == {"studio_id": "a", "place_id": 42} and not state["open"]
         if CASE == "refused":

@@ -6,6 +6,7 @@ How each part of rbx-verify works, in detail. Start with the
 - [Local checks](#local-checks)
 - [Shared Studio access](#shared-studio-access)
 - [Opening Studio](#opening-studio)
+- [Restarting a broken Studio](#restarting-a-broken-studio)
 - [Verify Studio sources](#verify-studio-sources)
 - [Live scenarios](#live-scenarios)
 - [Devices and controllers](#devices-and-controllers)
@@ -108,6 +109,23 @@ allow MCP servers in its Assistant settings.
 
 Studio opens like any other window, so your window manager decides where it
 appears and whether it takes the keyboard.
+
+## Restarting a broken Studio
+
+`rbx-verify restart` closes the Studio that has the project's place open and
+opens the place again. It holds the queue, so no other job is interrupted.
+
+- **Which Studio.** The process whose log (found through `/proc/PID/fd`) names
+  the place as the last one opened. If no Studio answers, also a signed-in one
+  that never opened anything. Others are left alone.
+- **When.** Without `--force` only if the bridge gets no answer for 23 seconds
+  and the log has had no heartbeat for 60. A working Studio logs one about every
+  20 seconds, and a frozen one stops.
+- **`--force`** skips the log check and also closes a Studio that answers in
+  Edit. One that answers during a playtest is never closed.
+- **How.** SIGTERM, then SIGKILL after 5 seconds. Nothing is saved.
+
+Exit code 3 means nothing was closed. `closed` lists the ended processes.
 
 ## Verify Studio sources
 

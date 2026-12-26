@@ -27,8 +27,8 @@ Do not commit or push in the user's project unless they asked.
   seconds. Tests use a fake Studio and must never open or contact the real one.
 - `src/live.rs` runs playtests, `src/session.luau` is the part inside the game,
   `src/open.rs` opens Studio, `src/probe.rs` talks to the bridge.
-- Never end a playtest this tool did not start. Never close, save, sync or
-  publish a place.
+- Never end a playtest this tool did not start. Never save, sync or publish a
+  place. Only `src/restart.rs` may close Studio, and only this project's.
 - When a command or option changes, update its help text in `src/main.rs`,
   `man/rbx-verify.1` and the skill. A test compares the manual with the options.
 - Live checks need Studio. Ask before you use it if the user may be working in it.

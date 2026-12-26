@@ -27,7 +27,8 @@ playtest and ends it. Nobody should press Play.
 - Opening can take a few minutes. If it fails, `error` says what the user must
   do, such as signing in to Studio.
 - On Hyprland, Studio does not take the keyboard focus during a run.
-- Studio stays open afterwards. Leave it open, and never close it yourself.
+- Studio stays open afterwards. Leave it open. If it is broken, use
+  `rbx-verify restart`, and never close or kill it in another way.
 - A Studio with another project open is left alone. A second one is started.
 - If the run is blocked because someone is playing, leave that playtest alone.
   Tell the user and try again later. Never stop it.
@@ -71,7 +72,25 @@ by all agents. Never run around the queue with your own Studio playtest.
 | 3 | Blocked, nothing proven | Report the reason. Not a pass |
 | 4 | Files changed during the run | Rerun |
 | 5 | Timeout | Check the failure screenshot |
-| 6 | Studio or the tool broke, or Studio did not open | Rerun once, then report |
+| 6 | Studio or the tool broke, or Studio did not open | Rerun once, then see below |
+
+## When Studio is frozen or black
+
+Do not keep retrying against a broken Studio. Restart it yourself, without asking:
+
+1. When a second run in a row says that Studio is not answering, run
+   `rbx-verify restart --json`. It waits for other agents, closes only this
+   project's Studio, and only if it is frozen. Then it opens the place again.
+2. Use `rbx-verify restart --force --json` when Studio still runs but is broken.
+   Signs are a black screenshot although the game should show something, or
+   exit 3 from step 1 that names `--force`. Look at the screenshot first. A
+   failed test or a script error is not a reason. Force loses unsaved changes in
+   a place without Team Create, so ask the user first if the place has none or
+   you do not know.
+3. Run the check again. If Studio breaks again after one restart, stop and tell
+   the user what you saw.
+
+A running playtest that answers is never closed, even with `--force`.
 
 ## Phones, tablets and controllers
 

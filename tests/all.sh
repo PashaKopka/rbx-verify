@@ -21,7 +21,7 @@ part() {
 }
 while read -r test; do
     name=${test##*/}
-    part "${name%-*}" "$test" --include-ignored --test-threads 4 &
+    part "${name%-*}" "$test" --include-ignored --test-threads 8 &
 done < "$logs/tests"
 part harness.luau luau tests/harness.luau &
 part session.luau lune run tests/session.luau &

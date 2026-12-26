@@ -55,6 +55,10 @@ Never contacts Studio.
 .B verify\-sources \fR[\fB\-\-wait\-secs\fR \fIN\fR] [\fB\-\-timeout\-secs\fR \fIN\fR] [\fB\-\-no\-open\fR]
 Lists differences between Studio's scripts and the disk. Changes nothing.
 .TP
+.B restart \fR[\fB\-\-force\fR] [\fB\-\-wait\-secs\fR \fIN\fR]
+Closes a frozen Studio and opens the place again. See
+.BR "A BROKEN STUDIO" .
+.TP
 .B doctor
 Lists the tools and project parts that are ready or missing, with the fix.
 Never contacts Studio.
@@ -145,7 +149,9 @@ started.
 .IP \(bu 2
 Studio closes while opening: it is started once more.
 .PP
-Studio is never closed by this command, and nothing is saved or published.
+Only
+.B restart
+closes Studio. Nothing is ever saved or published.
 The user must be signed in to Studio.
 The report has
 .B studio_opened
@@ -153,6 +159,29 @@ with the value
 .I studio
 or
 .IR place .
+.SH A BROKEN STUDIO
+Studio can freeze or show only a black picture. Every run then ends with "Studio
+is not answering" or a black screenshot.
+.B rbx\-verify restart
+replaces it.
+.PP
+It waits for other agents, and closes only the Studio that has this project's
+place open, or a frozen one that has nothing open. Without options it does so only when Studio is frozen: it does not
+answer and its log shows no sign of life for a minute.
+.TP
+.B \-\-force
+Also closes a Studio that still runs, for example one with a black picture.
+A Studio that answers during a playtest is not closed, even with this option.
+.PP
+Studio is ended without saving. With Team Create, edits are already on Roblox's
+servers. Without it, unsaved changes are lost, except what Studio kept in its own
+.I AutoSaves
+folder.
+The report lists the ended processes in
+.BR closed .
+Exit code 3 means that nothing was closed, and
+.B error
+says why.
 .SH CONFIGURATION
 .I rbx\-verify.toml
 in the project root. Paths are relative to it.

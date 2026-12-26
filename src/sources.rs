@@ -257,12 +257,17 @@ impl Settings {
         self.mappings.values()
     }
 
-    pub fn plan(self, inputs: Vec<PathBuf>) -> Result<Plan> {
+    pub fn place(&self) -> Result<u64> {
         let place = self.place_id;
         ensure!(
             place > 0 && place < (1 << 53),
             "expected a positive, exactly representable place_id"
         );
+        Ok(place)
+    }
+
+    pub fn plan(self, inputs: Vec<PathBuf>) -> Result<Plan> {
+        let place = self.place()?;
         let roots: Vec<_> = self.mappings.keys().cloned().collect();
         ensure!(!roots.is_empty(), "missing Studio mappings");
         let mut inputs = inputs;

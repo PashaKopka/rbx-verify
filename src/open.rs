@@ -22,7 +22,7 @@ pub const BY_HAND: &str = "Open Roblox Studio with the project's place and run t
 
 /// Studio processes of this machine. Only the program itself counts, not a
 /// shell whose arguments mention it.
-fn processes() -> Result<Vec<String>> {
+pub fn processes() -> Result<Vec<String>> {
     let out = Command::new("pgrep")
         .args(["-f", r"^[^ ]*RobloxStudioBeta\.exe"])
         .output()
@@ -96,6 +96,13 @@ pub fn bridge(
     Ok(bridge)
 }
 
+/// Start Studio after a broken one was closed.
+pub fn again(bridge: &mut Bridge, report: &mut Value) -> Result<()> {
+    launch(Some(bridge), || false)?;
+    report["studio_opened"] = json!("studio");
+    revive(bridge)
+}
+
 /// A bridge can die right after a launch, because it attached to a helper of
 /// the launcher that has already left. Keep the bridge if it still answers.
 fn revive(bridge: &mut Bridge) -> Result<()> {
@@ -123,7 +130,7 @@ fn studios(bridge: &mut Bridge) -> Result<Vec<Value>> {
 }
 
 /// A Studio on its start page has no place, saved or not.
-fn on_start_page(studio: &Value) -> bool {
+pub fn on_start_page(studio: &Value) -> bool {
     studio["mode"] == "Unavailable" && studio["placeId"].is_null() && studio["file"].is_null()
 }
 
